@@ -1,6 +1,7 @@
 {
   "_about": "Compatibility is keyed by 3DS program ID. Top-level profiles preserve Wii U build settings. _wiiu and _cemu add display-only results. Cemu entries default to Plays and can be marked Limited for setup or short smoke checks. Complete is reserved for finished Wii U verification. mixed selects the safe video decoder for the tested base edition.",
   "_wiiu": {
+    "0004000000030200": {"name": "Kid Icarus: Uprising", "status": "Plays", "note": "Playtest report #156: played well. Only FPS issues with lots of projectiles on screen"},
     "0004000000032D00": {"name": "Super Street Fighter IV 3D Edition", "status": "Plays", "note": "Project playtest confirmed gameplay. The next opponent can show the wrong portrait, and minor texture issues remain."},
     "0004000000076500": {"name": "Luigi's Mansion 2", "status": "Plays", "note": "Project playtest, European edition. Gameplay and cutscenes often fell below 30 fps, and the GamePad map could turn black while the HUD remained visible."},
     "0004000000148900": {"name": "Hatsune Miku: Project Mirai DX", "status": "Plays", "note": "Project playtest reported that the European edition played well."},
