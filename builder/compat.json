@@ -4,6 +4,7 @@
     "0004000000032D00": {"name": "Super Street Fighter IV 3D Edition", "status": "Plays", "note": "Project playtest confirmed gameplay. The next opponent can show the wrong portrait, and minor texture issues remain."},
     "0004000000076500": {"name": "Luigi's Mansion 2", "status": "Plays", "note": "Project playtest, European edition. Gameplay and cutscenes often fell below 30 fps, and the GamePad map could turn black while the HUD remained visible."},
     "0004000000148900": {"name": "Hatsune Miku: Project Mirai DX", "status": "Plays", "note": "Project playtest reported that the European edition played well."},
+    "000400000017A400": {"name": "Fire Emblem Fates", "status": "Limited", "note": "Playtest report #154: didn't work. Character creation screen missing face, all cutscenes paint screen white(not sure which effect but it has to be common to paint 95% of the screen white), most squares on map black Succeeds #145 #150"},
     "00040000001D1C00": {"name": "WarioWare Gold", "status": "Plays", "note": "Project playtest with the v1.2.0 update reported good gyro controls and an incorrectly rendered imported Mii. A separate report describes graphics corruption in a different test (issue #51)."}
   },
   "_cemu": {
