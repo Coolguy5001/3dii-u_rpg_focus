@@ -15,8 +15,8 @@
     "0004000000054000": {"status": "Limited", "note": "Reached the opening world map. Level gameplay is unverified."},
     "0004000000076500": {"note": "Played Gloomy Manor A-1 through the front gate, up the stairs, and to the first E. Gadd call."},
     "000400000007AE00": {"note": "Played World 1-1 on a build with DLC."},
-    "000400000008C300": {"note": "Visited a resident's apartment and confirmed Save and Continue."},
     "0004000000086300": {"note": "Played in town and used the clothing design tool."},
+    "000400000008C300": {"note": "Visited a resident's apartment and confirmed Save and Continue."},
     "00040000000A5E00": {"note": "Played the opening plaza through the early Toad rescues at about 30 fps. The battle and town-unfolding reports still need verification."},
     "00040000000D5A00": {"note": "Reached the opening Antasma tutorial battle."},
     "00040000000EC300": {"name": "The Legend of Zelda: A Link Between Worlds", "note": "Explored Hyrule. Longer Cemu runs tested fixes for earlier reports of GamePad flashing and shader stutter on Wii U."},
@@ -32,7 +32,8 @@
     "00040000001BB200": {"name": "Metroid: Samus Returns", "status": "Limited", "note": "Reached the SR388 landing and map. The fix for earlier disappearing visuals still needs a Wii U retest."},
     "00040000001D1C00": {"note": "Played early Mash League microgames in Story mode."},
     "00040000001D6800": {"name": "Yo-kai Watch 3", "note": "Explored the kitchen, won the early Cornfused battle, and returned to Mom."},
-    "00040000001D7100": {"name": "Persona Q2: New Cinema Labyrinth", "note": "Explored the city, won the first battle, entered the portal, and saved."}
+    "00040000001D7100": {"name": "Persona Q2: New Cinema Labyrinth", "note": "Explored the city, won the first battle, entered the portal, and saved."},
+    "000400000F700200": {"name": "Xenoblade Chronicles 3D", "note": "Playtest report #153: played with issues. low framrates textures not loading correctly on cemu"}
   },
   "000400000008C300": {"slug": "tomodachi", "title_id": "0005000010334467", "name": "Tomodachi Life", "product": "WUP-N-TMDF", "folder": "Tomodachi_Life",
                        "status": "Plays", "note": "About 30 fps in console testing. User reports stutter while saving."},
