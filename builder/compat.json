@@ -10,6 +10,7 @@
     "0004000000148900": {"name": "Hatsune Miku: Project Mirai DX", "status": "Plays", "note": "Project playtest reported that the European edition played well."},
     "0004000000161300": {"name": "Sonic Boom: Fire & Ice", "status": "Limited", "note": "Playtest report #161: didn't work. Same thing as Shattered Crystal, same error as the other builds of No Recompiled Code"},
     "000400000017A400": {"name": "Fire Emblem Fates", "status": "Limited", "note": "Playtest report #154: didn't work. Character creation screen missing face, all cutscenes paint screen white(not sure which effect but it has to be common to paint 95% of the screen white), most squares on map black Succeeds #145 #150"},
+    "000400000019BD00": {"name": "Mario Party: Star Rush", "status": "Plays", "note": "Playtest report #162: played with issues. it Boots and Runs but has many Graphical issues, but i noticed that was little less than the previous build"},
     "00040000001D1C00": {"name": "WarioWare Gold", "status": "Plays", "note": "Project playtest with the v1.2.0 update reported good gyro controls and an incorrectly rendered imported Mii. A separate report describes graphics corruption in a different test (issue #51)."}
   },
   "_cemu": {
