@@ -1,6 +1,7 @@
 {
   "_about": "Compatibility is keyed by 3DS program ID. Top-level profiles preserve Wii U build settings. _wiiu and _cemu add display-only results. Cemu entries default to Plays and can be marked Limited for setup or short smoke checks. Complete is reserved for finished Wii U verification. mixed selects the safe video decoder for the tested base edition.",
   "_wiiu": {
+    "0004000000030100": {"name": "Kid Icarus: Uprising", "status": "Plays", "note": "Playtest report #169: played with issues. While the game technically runs, it runs very poorly. The game targets 30 FPS, but very rarely reaches it. As detailed in previous tests from other users, the cutscenes slow down, but other reports say that it \"plays great,\" only having FPS issues when \"lot…"},
     "0004000000030200": {"name": "Kid Icarus: Uprising", "status": "Plays", "note": "Playtest report #156: played well. Only FPS issues with lots of projectiles on screen"},
     "0004000000032D00": {"name": "Super Street Fighter IV 3D Edition", "status": "Plays", "note": "Project playtest confirmed gameplay. The next opponent can show the wrong portrait, and minor texture issues remain."},
     "0004000000055F00": {"status": "Plays", "note": "Playtest report #166: played with issues. it boots and runs well, the freeze when E. Gadd shows the DS seems to be fixed and has little graphical issues and has some FPS drops in the cutscenes transitions while the cutscenes itself seems runs well with some little FPS drops and has little low perfo…"},
