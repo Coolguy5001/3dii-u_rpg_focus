@@ -31,6 +31,7 @@
     "00040000001B5100": {"name": "Pokémon Ultra Moon", "status": "Plays", "note": "Project Wii U playtest with the update. Playtest report #185: played with issues. los fps en gameplay bajan a menos de 10 fps aunque se baje la resolucion, en la version 1.0.3 iba a los 20fps, ademas, el juego crashea cuando se borra partida a traves del la opcion (el el menu del titulo , cruceta hacia arriba+ B y X a la vez) aunque el m…"},
     "00040000001BCA00": {"name": "Culdcept Revolt", "status": "Limited", "note": "Playtest report #189: didn't work. Does not boot - \"no recompiled code...\""},
     "00040000001D1C00": {"name": "WarioWare Gold", "status": "Plays", "note": "Project playtest with the v1.2.0 update reported good gyro controls and an incorrectly rendered imported Mii. A separate report describes graphics corruption in a different test (issue #51)."},
+    "0004000000934200": {"name": "CODE OF PRINCESS", "status": "Plays", "note": "Playtest report #192: played well. The game works pretty well, video is like 29-30, gameplay is like 50-60fps"},
     "000400000F700200": {"name": "Xenoblade Chronicles 3D", "status": "Plays", "note": "Playtest report #177: played with issues. Low framerates on WiiU (hovering around 15FPS, also lowering the resolution to 480p doesn't change it)."}
   },
   "_cemu": {
