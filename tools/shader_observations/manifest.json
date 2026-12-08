@@ -1,5 +1,4 @@
 {
-  "version": 1,
   "description": "Portable render-state records and vertex fingerprints/recipes. Preserved/confirmed files retain prior build coverage; they are not proof that gameplay exercised each state. No vertex program words, ROM data, keys or console logs.",
   "files": {
     "games/bowsers_inside/shader_logs/abi_fs_log.bin": {
@@ -538,6 +537,14 @@
       "bytes": 880,
       "sha256": "31f6541db2643295f24cdd95649d20c7da13c4f18be8c4d32449db53e3d1b2ad"
     },
+    "games/g_afee/shader_logs/console_observed.vsf": {
+      "bytes": 160,
+      "sha256": "b88841303aaa89f8bbe52b9348e2afb04d57e3f9a4c5243a1e1ab05a59b88d57"
+    },
+    "games/g_afee/shader_logs/console_observed_fs.bin": {
+      "bytes": 98016,
+      "sha256": "9928b417c59c4eb0ac7286b676b38479a4b0d0f11e852c906fdf965856f906f9"
+    },
     "games/g_aggp/shader_logs/cemu_1114_141001.bin": {
       "bytes": 2996,
       "sha256": "4a23181e3c5e9539b82110e7c405c2ec1735fb58a1c1e642d5335f976cd519f5"
@@ -985,6 +992,14 @@
     "games/g_bfge/shader_logs/hardware_gsx.vsf": {
       "bytes": 1824,
       "sha256": "696c2faa4c0a00358ff50c1e03afdaa22065b730296c23146d0b841211623069"
+    },
+    "games/g_bfze/shader_logs/cemu_observed_fs.bin": {
+      "bytes": 96,
+      "sha256": "36aabe707ec2744db936cfa23321938ef4b517efb42e1921e1475fd033bcb185"
+    },
+    "games/g_bfze/shader_logs/console_observed_fs.bin": {
+      "bytes": 59980,
+      "sha256": "975e4e5c8505b7f882d50018439be02eceb290c7d8a8e8311494ff684558808b"
     },
     "games/g_bhde/shader_logs/cemu_w0435.bin": {
       "bytes": 164,
@@ -1806,5 +1821,6 @@
       "bytes": 1440,
       "sha256": "62b9e7b697cd557c2b0720b5290792603ba514ad027b1244969e638d7ea24f78"
     }
-  }
+  },
+  "version": 1
 }
