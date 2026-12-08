@@ -14,7 +14,7 @@ ApplicationWindow {
     minimumWidth: 640
     minimumHeight: 480
     visible: false  // gui.run() places it and shows it, so a check can load it unseen
-    title: "3Dii U Builder " + app.version
+    title: "3Dii U Builder — FE Edition " + app.version
     font.family: T.font
     font.pixelSize: 13
 
@@ -194,6 +194,7 @@ ApplicationWindow {
             TabButton { text: "Optional Files" }
             TabButton { text: "Art and Sound" }
             TabButton { text: "Build" }
+            TabButton { text: "Advanced" }
         }
 
         StackLayout {
@@ -447,6 +448,76 @@ ApplicationWindow {
                         placeholderText: "What the build does shows here."
                         onTextChanged: cursorPosition = length
                         background: Rectangle { color: win.palette.base; border.color: win.palette.mid }
+                    }
+                }
+            }
+
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                contentWidth: availableWidth
+                ColumnLayout {
+                    width: parent.width
+                    spacing: 8
+                    RowLayout {
+                        Label { text: "Renderer profile:" }
+                        ComboBox {
+                            Accessible.name: "Renderer profile"
+                            readonly property var keys: ["auto", "upstream", "rpg", "custom"]
+                            model: ["Automatic", "3Dii U default", "FE optimized", "Custom"]
+                            currentIndex: keys.indexOf(app.rendererProfile)
+                            enabled: app.hasGame && !win.busy
+                            onActivated: function(index) { app.setRendererProfile(keys[index]) }
+                        }
+                    }
+                    Label {
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap
+                        text: app.rendererResolved === "upstream" ? "Original 3Dii U renderer. Switching engines requires a rebuild." : "FE renderer. Experimental on untested games."
+                    }
+                    CheckBox {
+                        text: "Enhanced memory management (rebuild required)"
+                        checked: app.rendererMemory
+                        enabled: app.hasGame && !win.busy && app.rendererResolved !== "upstream"
+                        onClicked: app.setRendererMemory(checked)
+                    }
+                    Label {
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap
+                        text: "Allocation recovery, reusable buffers and optional GPU allocation safety. Restart settings cannot change this choice."
+                    }
+                    RowLayout {
+                        Label { text: "Texture cache budget:" }
+                        ComboBox {
+                            Accessible.name: "Texture cache budget"
+                            readonly property var budgets: [64, 96, 128]
+                            model: ["64 MiB", "96 MiB", "128 MiB"]
+                            currentIndex: budgets.indexOf(app.rendererBudget)
+                            enabled: app.hasGame && !win.busy && app.rendererResolved !== "upstream"
+                            onActivated: function(index) { app.setRendererBudget(budgets[index]) }
+                        }
+                    }
+                    Button {
+                        visible: app.rendererResolved !== "upstream"
+                        text: "Export restart settings..."
+                        enabled: app.hasGame && !win.busy
+                        onClicked: app.exportRendererOptions()
+                    }
+                    Repeater {
+                        model: app.rendererResolved === "upstream" ? [] : app.rendererOptions
+                        ColumnLayout {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 0
+                            CheckBox {
+                                text: modelData.label; checked: modelData.checked
+                                enabled: app.hasGame && !win.busy && modelData.available
+                                onClicked: app.setRendererOption(modelData.key, checked)
+                            }
+                            Label {
+                                Layout.fillWidth: true; Layout.leftMargin: 25
+                                text: modelData.description; wrapMode: Text.WordWrap; opacity: 0.8
+                            }
+                        }
                     }
                 }
             }

@@ -109,7 +109,7 @@ def use_engine(root):
     """With its own engine the app brings its toolchain too, and builds in a folder of the user's: its own folder may be read-only."""
     if root and os.path.basename(root) == 'engine':
         base = os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), '.local', 'share')
-        work = os.environ.setdefault('THREEDII_WORK', os.path.join(base, '3Dii U Builder'))
+        work = os.environ.setdefault('THREEDII_WORK', os.path.join(base, '3Dii U Builder FE Edition'))
         os.environ.setdefault('THREEDII_BUILD', chosen_build() or work)  # the big build files, pipeline.BUILD
         root = short_path(root, work)
         os.environ.setdefault('THREEDII_DEVKITPRO', os.path.join(root, 'devkitpro').replace('\\', '/'))

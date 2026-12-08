@@ -473,6 +473,14 @@ def runtime_sources(host=False):
     return sources
 
 
+def runtime_unit_extra(extra, base):
+    """Limit profile-only definitions to the translation units that use them."""
+    reference_units = ('gx2_backend.cpp', 'frontend_wiiu.cpp', 'core.cpp')
+    return [f for f in extra if not f.startswith('-DTHREEDII_RPG_') or
+            (f.startswith(('-DTHREEDII_RPG_REFERENCE=', '-DTHREEDII_RPG_MEMORY=')) and base in reference_units) or
+            (f.startswith(('-DTHREEDII_RPG_MASK=', '-DTHREEDII_RPG_BUDGET=')) and base == 'gx2_backend.cpp')]
+
+
 def build_runtime(g, args):
     """the runtime every game links: one build of it serves them all"""
     obj_dir = f'{WORK}/rt_measure' if MEASURE else f'{WORK}/rt_std'
@@ -506,7 +514,9 @@ def build_runtime(g, args):
     for s in sources:
         base = os.path.basename(s)
         name = base
-        flags = runtime_flags(extra)
+        # These profile macros belong only to the modified translation units.
+        # Custom mask/budget affect the renderer alone, not recompiled game code.
+        flags = runtime_flags(runtime_unit_extra(extra, base))
         if base == 'apt_mii_qr.cpp':
             flags += [f'-I{ROOT}/toolchain/aac_ppc/include']
         if FFL_TRIAL and base in ('gx2_backend.cpp', 'mii_face.cpp'):

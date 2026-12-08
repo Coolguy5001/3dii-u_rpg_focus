@@ -249,6 +249,32 @@ int main(int argc, char **) {
     }
     puts("vertex cache: immutable-copy validation and delayed allocation reuse passed");
 
+    // Staging reuse may stay on without pooling or vertex shadows.
+    clear();
+    reuse_renderer_allocations = true;
+    bypass_vertex_pool = true;
+    validate_raw_vertex_copy = false;
+    vertex_shadows_enabled = false;
+    std::vector<u8> ref_source(512, 0x48);
+    copy(0x20009000, ref_source.data(), 16, 16);
+    const auto *ref_old = copy(0x20009000, ref_source.data(), 16, 16);
+    assert(vtx_cache_size == 256 && hash_calls == 1 && vertex_shadow_bytes == 0);
+    assert(vtx_cache.begin()->second.allocation == 320 && !vtx_cache.begin()->second.shadow);
+    gx2_finish_list();
+    assert(copy(0x20009000, ref_source.data(), 16, 16) == ref_old && hash_calls == 2);
+    ref_source[15] = 0x21;
+    vtx_invalidate(0x2000900f, 1);
+    assert(vtx_cache.empty() && vtx_cache_size == 0 && ref_old[15] == 0x48);
+    copy(0x20009000, ref_source.data(), 16, 16);
+    const auto *ref_new = copy(0x20009000, ref_source.data(), 16, 16);
+    assert(ref_new[15] == 0x21 && ref_old[15] == 0x48);
+    st_flips += 4; vtx_cache_flip();
+    assert(vtx_retired.empty() && vertex_pool_bytes == 0);
+    clear();
+    vertex_shadows_enabled = true;
+    reuse_renderer_allocations = bypass_vertex_pool = false;
+    puts("vertex cache: no shadow/pool with staging reuse, hash and retirement passed");
+
     if (argc > 1) {
         // 256 arrays of 3000 16-byte vertices, four draws each: 46.9 MiB copied per list with cache off.
         constexpr u32 arrays = 256, count = 3000, stride = 16, lists = 20;

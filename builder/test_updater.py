@@ -53,9 +53,10 @@ def release(tag, digest='sha256:' + 'a' * 64, url=None, draft=False, name='3Dii 
 LIST = [release('builder-1.0-beta-2026-11-22', prerelease=True), release('builder-1.0-beta-2026-11-21', name='Source code.zip'),
         release('builder-1.0-beta-2026-11-20', draft=True), release('deps-1'), release('builder-1.0-beta-2026-11-19', digest=None),
         release('builder-1.0-beta-2026-11-18', url='https://example.com/3Dii U Builder.zip'),
-        release('builder-1.0-beta-2026-11-17', url='https://github.com/someone/else/releases/download/x/a.zip'),
+        release('builder-1.0-beta-2026-11-17', url='https://github.com/J-Glitch2502/3dii-u/releases/download/x/a.zip'),
         release('builder-1.0-beta-2026-11-16', digest='sha1:' + 'a' * 40),
         release('builder-1.0-beta-2026-11-12'), release('builder-1.0-beta-2026-11-14'), 'junk', {'tag_name': 'builder-1.0-2026-11-30'}]
+assert up.newest([release('builder-99.0-2026-12-08', url='https://github.com/J-Glitch2502/3dii-u/releases/download/x/a.zip')]) is None
 r = up.newest(LIST)
 assert r and r.tag == 'builder-1.0-beta-2026-11-14' and r.url.endswith('/3Dii U Builder.zip') and r.size == 10 and r.sha256 == 'a' * 64, r
 assert r.title == 'Title builder-1.0-beta-2026-11-14, 2026-11-14' and r.notes == 'notes'
@@ -98,7 +99,7 @@ def serve(data):
 api = serve(json.dumps(LIST).encode())
 assert up.check('builder-1.0-beta-2026-11-12', api).tag == 'builder-1.0-beta-2026-11-14'
 request, timeout = asked[0]
-assert request.full_url == up.API == 'https://api.github.com/repos/J-Glitch2502/3dii-u/releases?per_page=100' and timeout == 8
+assert request.full_url == up.API == 'https://api.github.com/repos/Coolguy5001/3dii-u_rpg_focus/releases?per_page=100' and timeout == 8
 assert request.get_header('User-agent') == '3DiiU-Builder' and request.get_header('Accept') == 'application/vnd.github+json'
 assert request.data is None
 assert up.check('builder-1.0-beta-2026-11-14', api) is None, 'up to date'
@@ -152,7 +153,7 @@ with tempfile.TemporaryDirectory() as tmp:
     raises(up.download, good, dl, opener=stops, says='stopped')
     assert os.listdir(dl) == []
     asked.clear()
-    for url in ('https://example.com/a.zip', 'https://github.com/J-Glitch2502/3dii-u.evil/releases/download/x/a.zip'):
+    for url in ('https://example.com/a.zip', 'https://github.com/Coolguy5001/3dii-u_rpg_focus.evil/releases/download/x/a.zip'):
         raises(up.download, up.Release(**{**good.__dict__, 'url': url}), dl, opener=serve(data), says='doesn\'t come from')
     raises(up.download, up.Release(**{**good.__dict__, 'tag': '../x'}), dl, opener=serve(data))
     assert asked == [] and os.listdir(dl) == []
@@ -238,7 +239,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # activate and the launch record: in a stand-in for the app's data folder
     os.environ['LOCALAPPDATA'] = os.path.join(tmp, 'local')
     home = up.home()
-    assert home == os.path.join(tmp, 'local', '3Dii U Builder', 'app')
+    assert home == os.path.join(tmp, 'local', '3Dii U Builder FE Edition', 'app')
     OLD, NEW = 'builder-1.0-beta-2026-11-12', 'builder-1.0-beta-2026-11-14'
     launch = os.path.join(home, 'launch.json')
 
@@ -395,7 +396,14 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         holder.kill()
         holder.wait()
-    os.remove(other_lock)
+    for attempt in range(50):
+        try:
+            os.remove(other_lock)
+            break
+        except PermissionError:
+            if attempt == 49:
+                raise
+            time.sleep(0.1)
     up.running_from = lambda: app  # the app the person unzipped
     outside = sorted(os.listdir(app))
     up.hold_version()

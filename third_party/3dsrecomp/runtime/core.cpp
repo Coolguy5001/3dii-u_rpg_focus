@@ -1,3 +1,7 @@
+// Strict reference profile: compile the preserved upstream translation unit.
+#if defined(THREEDII_RPG_REFERENCE) || (defined(THREEDII_RPG_MEMORY) && !THREEDII_RPG_MEMORY)
+#include "core_upstream_reference.inc"
+#else
 // Logging, guest memory reservation, and the address -> recompiled function dispatcher.
 #ifdef __WIIU__
 #include <coreinit/memdefaultheap.h>
@@ -540,3 +544,5 @@ extern "C" void rt_debug_log(const char *fmt, ...) {
 extern "C" void rt_undefined(CPU *c, u32 addr, u32 word) {
     FATAL("undefined instruction %08x at %08x (lr=%08x)\n", word, addr, c->r[14]);
 }
+
+#endif // THREEDII_RPG_REFERENCE

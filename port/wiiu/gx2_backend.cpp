@@ -1,3 +1,7 @@
+// Strict reference profile: compile the preserved upstream translation unit.
+#if defined(THREEDII_RPG_REFERENCE)
+#include "gx2_backend_upstream_reference.inc"
+#else
 // The PICA200 on GX2. Modeled on runtime/gpu/metal.mm, with the same division of labour: registers are decoded by the shared code
 // in runtime/gpu, and this file turns each draw into GPU state. Shaders are compiled ahead of time (tools/shadergen_main.cpp); a
 // draw whose vertex program has no compiled shader is shaded on the CPU instead, and logged so that a later build can include it.
@@ -69,6 +73,7 @@
 #include "darkmoon_policy.h"
 #include "surface_readback.h"
 #include "paired_readback.h"
+#include "rpg_renderer_options.h"
 #include "settings.h"
 #include "save_backup.h"
 #include "overlay_rows.h"
@@ -970,7 +975,8 @@ GX2FetchShader *get_fetch(const FetchKey &k) {
         wiiu::note("allocating fetch shader %u bytes", size);
         auto fs = std::make_unique<GX2FetchShader>();
         memset(fs.get(), 0, sizeof(GX2FetchShader));
-        void *mem = gpu_memalign(GX2_SHADER_PROGRAM_ALIGNMENT, size);
+        void *mem = rpg_renderer::enhanced_memory ? gpu_memalign(GX2_SHADER_PROGRAM_ALIGNMENT, size)
+                                                  : memalign(GX2_SHADER_PROGRAM_ALIGNMENT, size);
         if (!mem) FATAL("out of memory for a %u byte fetch shader\n", size);
         ++memory_fetch_loads; memory_fetch_bytes += size;
         GX2InitFetchShaderEx(fs.get(), (u8 *)mem, k.count, k.s, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
@@ -1421,6 +1427,7 @@ struct VtxEntry {
     const u8 *shadow = nullptr; // CPU-only exact source snapshot, behind the GPU buffer
     u32 used = 0, checked = 0;  // flips, command lists
 };
+bool vertex_shadows_enabled = true;
 std::unordered_map<u64, VtxEntry> vtx_cache;
 struct VtxRetired { void *ptr; u32 flip, allocation; };
 std::vector<VtxRetired> vtx_retired;  // same four-flip retirement rule as before
@@ -1437,8 +1444,9 @@ static u32 vertex_pool_class(u32 n) {
 static void vertex_pool_drain();
 static void *vertex_pool_alloc(u32 n, u32 &allocation) {
     allocation = n;
+    if (!reuse_renderer_allocations || bypass_vertex_pool) return memalign(64, n);
     const u32 i = vertex_pool_class(n);
-    if (!reuse_renderer_allocations || bypass_vertex_pool || i == VERTEX_POOL_CLASSES) return memalign(64, n);
+    if (i == VERTEX_POOL_CLASSES) return memalign(64, n);
     allocation = 256u << i;
     if (vertex_pool_count[i]) {
         --vertex_pool_count[i];
@@ -1456,8 +1464,9 @@ static void *vertex_pool_alloc(u32 n, u32 &allocation) {
     return p;
 }
 static void vertex_pool_recycle(void *p, u32 n) {
+    if (!reuse_renderer_allocations || bypass_vertex_pool) { free(p); return; }
     const u32 i = vertex_pool_class(n);
-    if (reuse_renderer_allocations && !bypass_vertex_pool && i < VERTEX_POOL_CLASSES && n == (256u << i) &&
+    if (i < VERTEX_POOL_CLASSES && n == (256u << i) &&
         vertex_pool_count[i] < VERTEX_POOL_SLOTS && n <= VERTEX_POOL_LIMIT - vertex_pool_bytes) {
         vertex_pool_buffers[i][vertex_pool_count[i]++] = p;
         vertex_pool_bytes += n;
@@ -1475,9 +1484,13 @@ constexpr u32 kVertexShadowBudget = 2u << 20, kVertexShadowMax = 64u << 10;
 u32 vertex_shadow_bytes;
 u64 vertex_shadow_checks, vertex_hash_checks, vertex_same_list, vertex_shadow_ticks, vertex_hash_ticks;
 
+static u64 vertex_accounted_bytes(const VtxEntry &e) {
+    return reuse_renderer_allocations && !bypass_vertex_pool ? e.allocation : (u64)e.size + (e.shadow ? e.bytes : 0);
+}
+
 void vtx_retire(VtxEntry &e) {
     if (e.buf) vtx_retired.push_back({e.buf, (u32)st_flips + 4, e.allocation});
-    vtx_cache_size -= reuse_renderer_allocations ? e.allocation : (u64)e.size + (e.shadow ? e.bytes : 0);
+    vtx_cache_size -= vertex_accounted_bytes(e);
     if (e.shadow) {
         vertex_shadow_bytes -= e.bytes;
         e.shadow = nullptr;
@@ -1619,7 +1632,7 @@ const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 k
     if (first_use && allow_stream && size <= RING_SIZE / 3 / 16) return stream(1);
     // Preserve the original GPU buffer and its padding. The bounded shadow
     // avoids a serial hash on a hit, without relaxing the per-list byte check.
-    bool shadow = !direct && bytes >= 128 && bytes <= kVertexShadowMax &&
+    bool shadow = vertex_shadows_enabled && !direct && bytes >= 128 && bytes <= kVertexShadowMax &&
         bytes <= kVertexShadowBudget - vertex_shadow_bytes && (u64)size + 64 + bytes <= 0xffffffffu;
     u32 allocation = 0;
     const OSTime alloc_start = profile_vertex_details && validate_raw_vertex_copy ? prof_now() : 0;
@@ -1649,7 +1662,7 @@ const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 k
     else if (profile_vertex_details) ++vertex_exact_new;
     if (hash_start) vertex_build_hash_ticks += OSGetSystemTime() - hash_start;
     e.checked = vtx_list;
-    vtx_cache_size += reuse_renderer_allocations ? e.allocation : (u64)size + (shadow ? bytes : 0);
+    vtx_cache_size += vertex_accounted_bytes(e);
     return buf;
 }
 
@@ -1951,7 +1964,7 @@ bool partial_tile_readback = true, force_cpu_offscreen = false;
 u32 partial_tile_reads, cpu_offscreen_fallbacks, native_readback_staging_hits;
 u64 partial_readback_tiles_converted, partial_readback_tiles_skipped;
 // Default on; diagnostic overrides isolate the GPU sampling and split mip paths.
-constexpr bool gpu_copy_rect_enabled = true;
+bool gpu_copy_rect_enabled = true, fast_tiled_conversion = true;
 bool gpu_copy_mip_enabled = true, split_mip_enabled = true, native_readback_enabled = true;
 // Readback phases are inclusive wall-clock timings on the graphics thread.
 u64 rb_ticks[4]{}, rb_bytes{};
@@ -2144,17 +2157,21 @@ static u64 trim_idle_textures(u32 wanted, bool exhaust) {
 void relieve_memory(u32 wanted) {
     const u32 now = (u32)st_flips;
     draw_done();
-    vertex_pool_drain();
+    if constexpr (rpg_renderer::enhanced_memory) vertex_pool_drain();
     for (auto it = vtx_cache.begin(); it != vtx_cache.end();)
         if (it->second.used != now) {
-            // draw_done above completed queued reads. Do not push into the
-            // retirement vector here: growing that vector can itself OOM.
-            const VtxEntry &e = it->second;
-            const u64 accounted = reuse_renderer_allocations ? e.allocation : (u64)e.size + (e.shadow ? e.bytes : 0);
-            free(e.buf);
-            vtx_cache_size -= accounted;
-            if (e.shadow) vertex_shadow_bytes -= e.bytes;
-            memory_vertex_freed += accounted;
+            if constexpr (rpg_renderer::enhanced_memory) {
+                // draw_done completed queued reads; do not grow the retirement vector during OOM.
+                const VtxEntry &e = it->second;
+                const u64 accounted = vertex_accounted_bytes(e);
+                free(e.buf);
+                vtx_cache_size -= accounted;
+                if (e.shadow) vertex_shadow_bytes -= e.bytes;
+                memory_vertex_freed += accounted;
+            } else {
+                // Upstream retirement policy, using this renderer's entry/accounting types.
+                vtx_retire(it->second);
+            }
             it = vtx_cache.erase(it);
         } else ++it;
     for (size_t i = 0; i < vtx_retired.size();)
@@ -2165,13 +2182,15 @@ void relieve_memory(u32 wanted) {
         } else i++;
     ++memory_recovery_calls;
     const u64 tex_before = tex_memory;
-    memory_texture_freed += trim_idle_textures(wanted, false);
-    const u64 next = std::max<u64>(64ull << 20, tex_memory + (16ull << 20));
-    if (next < texture_memory_budget) {
-        texture_memory_budget = next;
-        ++memory_budget_drops;
-        LOG("[renderer-memory] pressure budget now %u KB\n", (u32)(next >> 10));
-    }
+    if constexpr (rpg_renderer::enhanced_memory) {
+        memory_texture_freed += trim_idle_textures(wanted, false);
+        const u64 next = std::max<u64>(64ull << 20, tex_memory + (16ull << 20));
+        if (next < texture_memory_budget) {
+            texture_memory_budget = next;
+            ++memory_budget_drops;
+            LOG("[renderer-memory] pressure budget now %u KB\n", (u32)(next >> 10));
+        }
+    } else trim_idle_textures(wanted, false);
     LOG("[gx2] memory full (%u bytes wanted): textures %u KB -> %u KB, the vertex cache now %u KB\n", wanted, (u32)(tex_before >> 10), (u32)(tex_memory >> 10),
         (u32)(vtx_cache_size >> 10));
 }
@@ -2182,7 +2201,7 @@ void evict_textures(u64 keep = TEX_MEMORY_LIMIT) {
         auto it = std::min_element(textures.begin(), textures.end(), [](const auto &a, const auto &b) { return a->last_use < b->last_use; });
         if ((*it)->last_use + 2 >= use_counter) break;  // the GPU may still be reading it
         // No GPU commands are submitted during this eviction loop.
-        if (!waited) { draw_done(); waited = true; }
+        if (!rpg_renderer::enhanced_memory || !waited) { draw_done(); waited = true; }
         tex_memory -= (*it)->spare ? 2ull * (*it)->mem : (*it)->mem;
         mem::host_free((*it)->t.surface.image);
         mem::host_free((*it)->spare);
@@ -2202,7 +2221,7 @@ bool replace_image(Tex &e) {
         return false;
     }
     if (!e.spare) {
-        if (texture_memory_budget < TEX_MEMORY_LIMIT && tex_memory + e.mem > texture_memory_budget)
+        if (rpg_renderer::enhanced_memory && texture_memory_budget < TEX_MEMORY_LIMIT && tex_memory + e.mem > texture_memory_budget)
             evict_textures(texture_memory_budget > e.mem ? texture_memory_budget - e.mem : 0);
         e.spare = mem::host_alloc(f.alignment, e.mem);
         if (!e.spare) {
@@ -2416,7 +2435,7 @@ GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **f
     GX2CalcSurfaceSizeAndAlignment(&f);
     GX2InitTextureRegs(&e.t);
     e.mem = f.imageSize + f.mipmapSize;
-    if (texture_memory_budget < TEX_MEMORY_LIMIT && tex_memory + e.mem > texture_memory_budget)
+    if (rpg_renderer::enhanced_memory && texture_memory_budget < TEX_MEMORY_LIMIT && tex_memory + e.mem > texture_memory_budget)
         evict_textures(texture_memory_budget > e.mem ? texture_memory_budget - e.mem : 0);
     wiiu::note("allocating texture %08x %u bytes align %u", addr, e.mem, f.alignment);
     f.image = mem::host_alloc(f.alignment, e.mem);
@@ -2430,7 +2449,7 @@ GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **f
         relieve_memory(e.mem);
         f.image = mem::host_alloc(f.alignment, e.mem);
     }
-    if (!f.image) {
+    if (rpg_renderer::enhanced_memory && !f.image) {
         const u64 freed = trim_idle_textures(e.mem, true);  // relieve_memory already drained queued draws
         memory_texture_freed += freed;
         if (freed) f.image = mem::host_alloc(f.alignment, e.mem);
@@ -4275,7 +4294,7 @@ bool read_back_pixels(Surface &s, u8 *dst, const surface_readback::Spans *owned 
         f.tileMode = GX2_TILE_MODE_DEFAULT;
         small.viewNumSlices = 1;
         GX2CalcSurfaceSizeAndAlignment(&f);
-        f.image = rb_small_scratch.acquire(f.imageSize, f.alignment, true);
+        f.image = reuse_renderer_allocations ? rb_small_scratch.acquire(f.imageSize, f.alignment, true) : nullptr;
         small_cached = f.image != nullptr;
         if (!f.image) {
             f.image = memalign(f.alignment, f.imageSize);
@@ -4301,8 +4320,8 @@ bool read_back_pixels(Surface &s, u8 *dst, const surface_readback::Spans *owned 
     GX2CalcSurfaceSizeAndAlignment(&st);
     // The same synchronous staging lifetime also holds for native-sized
     // RGBA8 color readbacks. Keep the existing two-MiB bound and fallback.
-    if (reduced || ((partial_tile_readback || reuse_renderer_allocations) && dst && !s.depth && s.fmt == 0 &&
-                    s.sx == 1.0f && s.sy == 1.0f)) {
+    if (reuse_renderer_allocations && (reduced || (dst && !s.depth && s.fmt == 0 &&
+                    s.sx == 1.0f && s.sy == 1.0f))) {
         st.image = rb_linear_scratch.acquire(st.imageSize, st.alignment, false);
         linear_cached = st.image != nullptr;
         if (linear_cached && !reduced) ++native_readback_staging_hits;
@@ -4363,7 +4382,7 @@ bool read_back_pixels(Surface &s, u8 *dst, const surface_readback::Spans *owned 
         const float read_sx = reduced ? 1.0f : s.sx;
         const float read_sy = reduced ? 1.0f : s.sy;
         const u32 read_row0 = reduced ? 0u : s.row0;
-        const bool tile_fast = pf == 0 && !s.linear && read_sx == 1.0f && read_sy == 1.0f &&
+        const bool tile_fast = fast_tiled_conversion && pf == 0 && !s.linear && read_sx == 1.0f && read_sy == 1.0f &&
             s.w && s.h && !((s.w | s.h) & 7u) && !((uintptr_t)dst & 3u) &&
             s.w <= st.width && s.w <= st.pitch && (u64)read_row0 + s.h <= st.height;
         if (tile_fast) {
@@ -4465,7 +4484,7 @@ static void publish_owned_readback(Surface &s, u8 *guest, const surface_readback
 // host images remain alive through one common fence. Cemu keeps its original
 // synchronous path (LINEAR_SPECIAL is not ordered like hardware copies).
 static bool read_overlapping_pair(u32 in, u32 out, u32 size, u32 in_wg, u32 out_wg) {
-    if (!paired_surface_readback || !partial_tile_readback || in_cemu) return false;
+    if (!paired_surface_readback || !partial_tile_readback || !reuse_renderer_allocations || in_cemu) return false;
     u32 bytes;
     if (!paired_readback::gapped_range(size, in_wg, out_wg, bytes)) return false;
     auto pair = paired_readback::select<Surface>(surfaces, in, bytes, eligible_native_owned_tiles);
@@ -5458,7 +5477,11 @@ static Surface *prepare_gpu_copy_destination(u32 addr, u32 w, u32 h) {
     Surface native{};
     // Like the padded copy, this is optional: do not take the fatal surface
     // allocation path just to accelerate a transfer. The caller can fall back.
+#if !defined(THREEDII_RPG_MEMORY) || THREEDII_RPG_MEMORY
     Surface *dst = get_surface(addr, w, h, 0, false, &native, nullptr, nullptr, false, true);
+#else
+    Surface *dst = get_surface(addr, w, h, 0, false, &native);
+#endif
     return dst && dst->sx == 1.0f && dst->sy == 1.0f && dst->sw == w && dst->sh == h &&
         dst->row0 == 0 && dst->image() ? dst : nullptr;
 }
@@ -7018,28 +7041,52 @@ void gfx_thread_init() {
     GX2ClearColor(drc_cb, 0, 0, 0, 1);
     restore_context();
     wiiu::fs_begin(0xC006);
-    // Enable the validated renderer paths. Diagnostic overrides isolate
-    // individual subsystems when investigating compatibility regressions.
-    reuse_renderer_allocations = true;
-    validate_raw_vertex_copy = true;
-    bypass_vertex_pool = wiiu::debug_flag("vertexpooloff");
+    // The Builder embeds a default configuration in the RPX. A per-title
+    // override is optional and takes effect only on the next start.
+    auto options = rpg_renderer::build_defaults;
+    if (FILE *f = fopen((wiiu::data_dir() + "/renderer-options.txt").c_str(), "rb")) {
+        char buf[96]{};
+        const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        const bool complete = n < sizeof(buf) - 1 && feof(f) && !ferror(f) && !memchr(buf, 0, n);
+        fclose(f);
+        if (!complete || !rpg_renderer::parse(buf, options))
+            LOG("[rpg-renderer] invalid override; retaining build defaults\n");
+        else LOG("[rpg-renderer] save override loaded\n");
+    }
+    using namespace rpg_renderer;
+    // Existing debug files take precedence for compatibility with earlier tests.
+    if (wiiu::debug_flag("texturebudget128")) options.budget = 128;
+    if (wiiu::debug_flag("vertexpooloff")) options.mask &= ~Pool;
+    if (wiiu::debug_flag("rendererprofile")) options.mask |= Profile;
+    if (wiiu::debug_flag("partialreadbackoff")) options.mask &= ~Partial;
+    if (wiiu::debug_flag("gappedcopyoff")) options.mask &= ~Padded;
+    if (wiiu::debug_flag("surfaceretirementoff")) options.mask &= ~Lifecycle;
+    if (wiiu::debug_flag("nativereadbackoff")) options.mask &= ~Native;
+    if (wiiu::debug_flag("splitmipoff")) options.mask &= ~Split;
+    if (wiiu::debug_flag("gpumipcopyoff")) options.mask &= ~Mip;
+    options = normalize(options);
+    LOG("[rpg-renderer] schema 1 mask %u budget %u MiB enhanced memory %u\n", options.mask, options.budget, (u32)enhanced_memory);
+    reuse_renderer_allocations = options.on(Reuse);
+    validate_raw_vertex_copy = options.on(Raw);
+    vertex_shadows_enabled = options.on(Shadow);
+    bypass_vertex_pool = !options.on(Pool);
     if (wiiu::debug_flag("vertexcacheoff")) use_vtx_cache = false;
     // Detailed vertex and readback timings are opt-in; basic recovery
     // counters remain available without them.
-    profile_vertex_details = wiiu::debug_flag("rendererprofile");
-    compact_integer_fetch = validate_raw_vertex_copy;
-    repack_fixed_vertices = true;
+    profile_vertex_details = options.on(Profile);
+    compact_integer_fetch = options.on(Compact);
+    repack_fixed_vertices = options.on(Repack);
     profile_readback_details = profile_vertex_details;
     LOG("[readback-profile] readback profile %u\n", (u32)profile_readback_details);
-    direct_owned_tile_readback = true;
-    paired_surface_readback = true;
+    direct_owned_tile_readback = options.on(Direct);
+    paired_surface_readback = options.on(Paired);
     LOG("[owned-readback] direct owned tiles %u paired aliases %u\n", (u32)direct_owned_tile_readback, (u32)paired_surface_readback);
     LOG("[vertex-cache] exact copy %u pool bypass %u cache %u\n", (u32)validate_raw_vertex_copy,
         (u32)bypass_vertex_pool, (u32)use_vtx_cache);
     LOG("[vertex-layout] Vertex layout profile %u compact integer fetch %u fixed repack %u\n",
         (u32)profile_vertex_details, (u32)compact_integer_fetch, (u32)repack_fixed_vertices);
     LOG("[allocation-reuse] reuse enabled %u\n", (u32)reuse_renderer_allocations);
-    reload_small_targets = true;
+    reload_small_targets = options.on(Reload);
     LOG("[target-reload] small target reload %u\n", (u32)reload_small_targets);
     draw_trace_enabled = wiiu::debug_flag("drawtrace");
     if (draw_trace_enabled)
@@ -7054,20 +7101,21 @@ void gfx_thread_init() {
     // check_ports.py's runs say they're in Cemu, which has no decoder for signed bytes made into floats and leaves such an attribute out
     // (NSMB2's world map lost its ground, 2026-11-11): there the CPU makes them. The console's GPU fetches them itself.
     in_cemu = wiiu::debug_flag("cemu");
-    partial_tile_readback = !wiiu::debug_flag("partialreadbackoff");
-    gapped_copy_enabled = !wiiu::debug_flag("gappedcopyoff");
+    partial_tile_readback = options.on(Partial);
+    fast_tiled_conversion = options.on(Tiles);
+    gpu_copy_rect_enabled = options.on(Rect);
+    gapped_copy_enabled = options.on(Padded);
     LOG("[gapped-copy] enabled %u\n", (unsigned)gapped_copy_enabled);
-    track_copy_lifecycle = !wiiu::debug_flag("surfaceretirementoff");
+    track_copy_lifecycle = options.on(Lifecycle);
     LOG("[surface-lifecycle] lifecycle %u\n", (unsigned)track_copy_lifecycle);
     // Keep the hardware-validated starting budget until the larger budget
     // has been compared on the cleaned-up renderer. Recovery can reduce either.
-    if (!wiiu::debug_flag("texturebudget128"))
-        texture_memory_budget = std::min<u64>(texture_memory_budget, 96ull << 20);
+    texture_memory_budget = std::min<u64>(texture_memory_budget, (u64)options.budget << 20);
     LOG("[renderer-memory] startup texture budget %u KB\n", (u32)(texture_memory_budget >> 10));
     force_cpu_offscreen = wiiu::debug_flag("cpuoffscreen");
-    native_readback_enabled = !wiiu::debug_flag("nativereadbackoff");
-    split_mip_enabled = !wiiu::debug_flag("splitmipoff");
-    gpu_copy_mip_enabled = !wiiu::debug_flag("gpumipcopyoff");
+    native_readback_enabled = options.on(Native);
+    split_mip_enabled = options.on(Split);
+    gpu_copy_mip_enabled = options.on(Mip);
     LOG("[gpu-copy-config] native readback %u, split mip %u, mip copy %u\n",
         (unsigned)native_readback_enabled, (unsigned)split_mip_enabled, (unsigned)gpu_copy_mip_enabled);
     LOG("[readback-config] readback %u, CPU offscreen reference %u, viewport override %d\n",
@@ -9188,3 +9236,5 @@ void input_override(u32 &buttons, bool &touch, u16 &tx, u16 &ty) {
     }
 }
 }  // namespace wiiu
+
+#endif // THREEDII_RPG_REFERENCE

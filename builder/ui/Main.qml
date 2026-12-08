@@ -17,7 +17,7 @@ ApplicationWindow {
     minimumWidth: 960
     minimumHeight: 540
     visible: false  // gui.run() sizes it to its screen and shows it, so a check can load it unseen
-    title: "3Dii U Builder"
+    title: "3Dii U Builder — FE Edition"
     font.family: T.font
     color: pal.bgBottom
 
@@ -524,11 +524,15 @@ ApplicationWindow {
                     anchors.centerIn: parent
                     spacing: 10
                     Image { source: appIcon; width: 44; height: 44; fillMode: Image.PreserveAspectFit; smooth: true; mipmap: true; Accessible.ignored: true; anchors.verticalCenter: parent.verticalCenter }
-                    Row {
+                    Column {
                         anchors.verticalCenter: parent.verticalCenter
                         visible: !win.narrow
-                        Label { text: "3D"; color: pal.red; font.family: T.display; font.pixelSize: 22; font.weight: Font.Black }
-                        Label { text: "ii U"; color: pal.accentText; font.family: T.display; font.pixelSize: 22; font.weight: Font.Black }
+                        spacing: 0
+                        Row {
+                            Label { text: "3D"; color: pal.red; font.family: T.display; font.pixelSize: 22; font.weight: Font.Black }
+                            Label { text: "ii U"; color: pal.accentText; font.family: T.display; font.pixelSize: 22; font.weight: Font.Black }
+                        }
+                        Label { text: "FE Edition"; color: pal.muted; font.pixelSize: 12; font.weight: Font.Bold }
                     }
                     Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
@@ -1299,6 +1303,68 @@ ApplicationWindow {
                                         title: tr("In-game menu"); sub: app.gameMenu ? tr("On, for every game you build. Its shortcut is under Settings.") : tr("Off: left out of the games you build.")
                                         Btn { compact: true; text: tr("Settings"); onClicked: win.page = "settings" }
                                     }
+                                    SRow {
+                                        title: tr("Renderer profile")
+                                        sub: app.rendererResolved === "upstream" ? tr("Original 3Dii U renderer. Switching engines requires a rebuild.") : tr("FE renderer. Experimental on untested games.")
+                                        ComboBox {
+                                            width: 200
+                                            enabled: app.hasGame && !win.busy
+                                            Accessible.name: tr("Renderer profile")
+                                            readonly property var keys: ["auto", "upstream", "rpg", "custom"]
+                                            model: [tr("Automatic"), tr("3Dii U default"), tr("FE optimized"), tr("Custom")]
+                                            currentIndex: keys.indexOf(app.rendererProfile)
+                                            onActivated: function(index) { app.setRendererProfile(keys[index]) }
+                                        }
+                                    }
+                                    SRow {
+                                        title: tr("Enhanced memory management")
+                                        sub: tr("Allocation recovery, reusable buffers and optional GPU allocation safety. Rebuild required.")
+                                        CheckBox {
+                                            checked: app.rendererMemory
+                                            enabled: app.hasGame && !win.busy && app.rendererResolved !== "upstream"
+                                            Accessible.name: tr("Enhanced memory management")
+                                            onClicked: app.setRendererMemory(checked)
+                                        }
+                                    }
+                                    SRow {
+                                        title: tr("Texture cache budget")
+                                        sub: app.rendererMemory ? tr("Starting budget; the FE renderer can reduce it under pressure.") : tr("Fixed cache target; adaptive budget reduction is disabled.")
+                                        ComboBox {
+                                            width: 128
+                                            enabled: app.hasGame && !win.busy && app.rendererResolved !== "upstream"
+                                            Accessible.name: tr("Texture cache budget")
+                                            readonly property var budgets: [64, 96, 128]
+                                            model: ["64 MiB", "96 MiB", "128 MiB"]
+                                            currentIndex: budgets.indexOf(app.rendererBudget)
+                                            onActivated: function(index) { app.setRendererBudget(budgets[index]) }
+                                        }
+                                    }
+                                    Label {
+                                        visible: app.rendererResolved !== "upstream"
+                                        Layout.fillWidth: true
+                                        text: tr("Individual renderer options are remembered for this game. Changes become build defaults; restart-time overrides are also supported. Unchecking an option disables its dependent options.")
+                                        color: pal.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
+                                    }
+                                    SRow {
+                                        visible: app.rendererResolved !== "upstream"
+                                        title: tr("Export restart settings")
+                                        sub: tr("For installed FE-renderer builds; copy the exported file to the game's common save directory.")
+                                        Btn { compact: true; text: tr("Export"); enabled: app.hasGame && !win.busy; onClicked: app.exportRendererOptions() }
+                                    }
+                                    Repeater {
+                                        model: app.rendererResolved === "upstream" ? [] : app.rendererOptions
+                                        SRow {
+                                            required property var modelData
+                                            title: tr(modelData.label)
+                                            sub: tr(modelData.description)
+                                            CheckBox {
+                                                checked: modelData.checked
+                                                enabled: app.hasGame && !win.busy && modelData.available
+                                                Accessible.name: tr(modelData.label)
+                                                onClicked: app.setRendererOption(modelData.key, checked)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1315,6 +1381,7 @@ ApplicationWindow {
                                 { k: "DLC", v: app.hasDlc ? tr("Yes") : tr("No") },
                                 { k: tr("Mod"), v: app.hasMod ? tr("Yes") : tr("No") },
                                 { k: tr("Save"), v: app.hasSave ? tr("Yes") : tr("No") },
+                                { k: tr("Renderer"), v: app.rendererResolved === "upstream" ? tr("3Dii U default") : app.rendererProfile === "custom" ? tr("Custom") : tr("FE optimized") },
                                 { k: tr("Start-up"), v: app.artStyle === "console" ? "Virtual Console" : tr("Art only") },
                                 { k: tr("Goes to"), v: tr(app.destText) || tr("Not chosen") }
                             ]
@@ -1522,10 +1589,10 @@ ApplicationWindow {
                         anchors.verticalCenter: parent.verticalCenter
                         elide: Text.ElideRight
                         color: pal.text; font.pixelSize: 13
-                        text: app.compatState === "checking" ? tr("Looking on GitHub...")
-                            : app.compatState === "failed" ? tr("GitHub couldn't be reached. This is the list this Builder came with.")
-                            : app.compatFetched ? tr("Updated from GitHub") + " " + app.compatFetched
-                            : tr("The list this Builder came with. New playtests come from GitHub without a new app.")
+                        text: app.compatState === "checking" ? tr("Checking the FE Edition fork...")
+                            : app.compatState === "failed" ? tr("FE Edition list unavailable. Keeping the current compatibility list.")
+                            : app.compatFetched ? tr("Updated from FE Edition") + " " + app.compatFetched
+                            : tr("The list this Builder came with. New playtests come from the FE Edition fork.")
                     }
                     Btn { id: refreshBtn; compact: true; anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter; text: tr("Check now"); accessibleName: tr("Check GitHub for a newer list"); enabled: app.compatState !== "checking"; onClicked: app.refreshCompat() }
                 }
@@ -1779,12 +1846,12 @@ ApplicationWindow {
                     }
                     Panel {
                         Layout.alignment: Qt.AlignTop
-                        title: tr("Updates")
+                        title: tr("FE Edition updates")
                         SRow {
                             id: updatesRow
                             readonly property string st: app.updateState
                             line: false
-                            title: app.releaseTag ? "3Dii U Builder " + app.version : tr("A test build")
+                            title: app.releaseTag ? "3Dii U Builder — FE Edition " + app.version : tr("FE Edition — test build")
                             sub: st === "checking" ? tr("Checking...") : st === "none" ? tr("Up to date.")
                                 : st === "downloading" || st === "unpacking" ? tr("The update is downloading.")
                                 : st === "ready" || st === "restarting" ? tr("The update is ready.")

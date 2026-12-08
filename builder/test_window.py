@@ -125,6 +125,40 @@ try:
         game_page.setProperty('tab', tab)
         settle(f'game tab {tab}')
         assert named_pills(f'game tab {tab}')
+    # The new Advanced controls persist by title and select tested profiles.
+    state.game = SimpleNamespace(title_id=0x00040000000a0500)
+    state._load_renderer()
+    settle('RPG renderer options')
+    assert state.rendererProfile == 'auto' and state.rendererResolved == 'rpg'
+    assert state.rendererBudget == 96 and sum(r['checked'] for r in state.rendererOptions) == 17
+    state.setRendererOption('tiles', False)
+    settle('RPG renderer dependencies')
+    assert state.rendererProfile == 'custom'
+    assert not any(r['checked'] for r in state.rendererOptions if r['key'] in ('tiles', 'partial', 'direct', 'paired'))
+    state.setRendererOption('paired', True)
+    assert all(r['checked'] for r in state.rendererOptions if r['key'] in ('tiles', 'partial', 'paired', 'reuse'))
+    state.setRendererMemory(False)
+    settle('memory group disabled')
+    assert not state.rendererMemory
+    assert all(not r['checked'] and not r['available'] for r in state.rendererOptions if r['key'] in gui.renderer_options.MEMORY_KEYS)
+    state.setRendererOption('paired', True)
+    assert not any(r['checked'] for r in state.rendererOptions if r['key'] == 'paired')
+    state.setRendererBudget(128)
+    state.game = SimpleNamespace(title_id=0x0004000000030800)
+    state._load_renderer()
+    settle('upstream renderer profile')
+    assert state.rendererResolved == 'upstream' and state.rendererBudget == 128
+    state.game = SimpleNamespace(title_id=0x00040000000a0500)
+    state._load_renderer()
+    assert state.rendererProfile == 'custom' and state.rendererBudget == 128 and not state.rendererMemory
+    state.setRendererMemory(True)
+    settle('memory group enabled')
+    assert state.rendererMemory and all(r['checked'] for r in state.rendererOptions if r['key'] in ('reuse', 'pool'))
+    state.st.get('renderer_options', {}).pop(f'{state.game.title_id:016x}', None)
+    gui.save_settings(state.st)
+    state.game = None
+    state._renderer_state('auto', gui.renderer_options.resolve(0))
+    settle('renderer options reset')
     win.setProperty('page', 'compat')
     games_page = win.findChild(QObject, 'compatPage')
     settle('compat list view')
@@ -133,21 +167,21 @@ try:
     usa, eur = (catalog[i] for i in ('0004000000033500', '0004000000033600'))
     assert usa['name'] != eur['name'] and usa['wiiu_status'] == 'Plays' and eur['wiiu_status'] == 'Untested'
     assert usa['cemu_status'] == eur['cemu_status'] == 'Plays'
-    miku, persona = (catalog[i] for i in ('0004000000148900', '0004000000123400'))
+    miku, phoenix = (catalog[i] for i in ('0004000000148900', '0004000000138F00'))
     assert (miku['wiiu_status'], miku['cemu_status']) == ('Plays', 'Limited')
-    assert (persona['wiiu_status'], persona['cemu_status']) == ('Untested', 'Plays')
+    assert (phoenix['wiiu_status'], phoenix['cemu_status']) == ('Untested', 'Plays')
     for f in ('all', 'wiiu', 'cemu'):
         games_page.setProperty('platformFilter', f)
         settle(f'compat filter {f}')
         rows = [p for p in items(QQuickWindow.contentItem(win)) if p.objectName() == 'compatibilityRow']
         texts = [p.property('text') for row in rows for p in items(row) if p.isVisible()]
         assert (miku['name'] in texts) == (f != 'cemu')
-        assert (persona['name'] in texts) == (f != 'wiiu')
+        assert (phoenix['name'] in texts) == (f != 'wiiu')
         assert ('Wii U · ' + usa['wiiu_note'] in texts) == (f != 'cemu')
         assert ('Cemu · ' + usa['cemu_note'] in texts) == (f != 'wiiu')
     games_page.setProperty('platformFilter', 'all')
     settle('every platform again')
-    for result, badge in ((miku, 'Plays on Wii U'), (persona, 'Plays in Cemu')):
+    for result, badge in ((miku, 'Plays on Wii U'), (phoenix, 'Plays in Cemu')):
         state.game = SimpleNamespace(title_id=int(result['program_id'], 16))
         assert gui.pipeline.profile_for(state.game) is None
         state.refresh_note()
@@ -855,6 +889,16 @@ try:
     simple = engine.rootObjects()[-1]
     assert simple.objectName() == 'simple' and not simple.property('visible'), 'the simple window did not load, or showed itself'
     settle('the simple window')
+    state.game = SimpleNamespace(title_id=0x0004000000179800)
+    state.set(hasGame=True)
+    state._load_renderer()
+    simple.findChild(QObject, 'tabs').setProperty('currentIndex', 4)
+    settle('simple renderer options')
+    assert state.rendererResolved == 'rpg' and state.rendererBudget == 96
+    simple.findChild(QObject, 'tabs').setProperty('currentIndex', 0)
+    state.game = None
+    state._renderer_state('auto', gui.renderer_options.resolve(0))
+    settle('simple renderer options reset')
     state.setOutputFormat('homebrew')
     for parts in ('full', 'binary', 'shaders', 'both'):
         state.setHomebrewParts(parts)

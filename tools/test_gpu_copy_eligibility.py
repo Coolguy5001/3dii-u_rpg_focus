@@ -57,7 +57,12 @@ bool retire_gpu_copy(Surface &s) {
 Surface *get_surface(u32 addr, u32 w, u32 h, u32 fmt, bool depth, const Surface *scale,
                      const void *first = nullptr, const Surface *with = nullptr,
                      bool linear = false, bool optional_copy = false) {
-    assert(optional_copy && !depth && fmt == 0 && !linear && !first && !with && scale);
+#if !defined(THREEDII_RPG_MEMORY) || THREEDII_RPG_MEMORY
+    assert(optional_copy);
+#else
+    assert(!optional_copy);
+#endif
+    assert(!depth && fmt == 0 && !linear && !first && !with && scale);
     for (auto &s : surfaces) if (s->addr == addr && s->w == w && s->h == h) return s.get();
     ++allocations;
     return fail_alloc ? nullptr : add(addr, w, h);
@@ -102,7 +107,8 @@ int main() {
     puts("GPU copy eligibility: allocation decline, reuse, retirement, invalid ranges and tile bounds passed");
 }
 ''')
-exe = out / 'test.exe'
-subprocess.run(build3ds.HOST_CXX + ['-std=c++20', '-O1', '-Wall', '-Wextra',
-    '-I' + str(ROOT / 'port/wiiu'), str(cpp), '-static', '-lpthread', '-o', str(exe)], check=True)
-subprocess.run([str(exe)], check=True)
+for memory in (0, 1):
+    exe = out / f'test-memory-{memory}.exe'
+    subprocess.run(build3ds.HOST_CXX + ['-std=c++20', '-O1', '-Wall', '-Wextra', f'-DTHREEDII_RPG_MEMORY={memory}',
+        '-I' + str(ROOT / 'port/wiiu'), str(cpp), '-static', '-lpthread', '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)

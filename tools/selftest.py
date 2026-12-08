@@ -299,6 +299,8 @@ def main():
         'generated object cache': [[py, ROOT + '/tools/test_generated_objects.py']],
         'camera': camera(),
         'compiler policy': [[py, ROOT + '/builder/test_compiler_policy.py']],
+        'RPG renderer options': [[py, ROOT + '/builder/test_renderer_options.py']],
+        'RPG memory policy': [[py, ROOT + '/tools/test_rpg_memory_policy.py']],
         'trial tools': [[py, ROOT + '/tools/test_trial_tools.py']],
         'homebrew dev publisher': [[py, ROOT + '/tools/test_ftp_homebrew_dev.py']],
         'vertex arrays': vertex_arrays(),

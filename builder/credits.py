@@ -2,9 +2,13 @@
 licence texts are THIRD_PARTY_LICENSES.md, which the app ships beside itself (make_app.py) and the repository keeps at
 its root; keep the two lists in step."""
 
-APP, VERSION = '3Dii U Builder', '2.0'
+APP, VERSION = '3Dii U Builder — FE Edition', '2.0'
+# Preserve the existing preferences and file paths; isolate update binaries.
+SETTINGS_NAME = '3Dii U Builder'
+UPDATE_NAME = '3Dii U Builder FE Edition'
 LICENCE = 'EUPL-1.2'
-SOURCE = 'https://github.com/J-Glitch2502/3dii-u'
+UPSTREAM_SOURCE = 'https://github.com/J-Glitch2502/3dii-u'
+SOURCE = 'https://github.com/Coolguy5001/3dii-u_rpg_focus'
 DESIGN = 'syntcity'  # the Builder's UI and art design
 CONTRIBUTORS = 'sennecaelen, Clone-34242342, creeper88-boy, Mertoxx07, matte-oss and s58faster'
 
@@ -42,7 +46,7 @@ NOT_AFFILIATED = ('3Dii U is not affiliated with, endorsed by or sponsored by Ni
 
 def text():
     """the credits as plain text, for the command line"""
-    lines = [f'{APP} {VERSION}, free and open-source under the {LICENCE}: {SOURCE}', f'UI and art design: {DESIGN}',
+    lines = [f'{APP} {VERSION}, free and open-source under the {LICENCE}: {SOURCE}', f'Original 3Dii U project: {UPSTREAM_SOURCE}', f'UI and art design: {DESIGN}',
              'Virtual Console-style icon design: Walegy (https://github.com/J-Glitch2502/3dii-u/issues/45)',
              f'Code contributions: {CONTRIBUTORS}', RELEASE_CREDITS, '', 'Built on:']
     lines += [f'  {what}: {who} ({lic}), {url}' for what, who, lic, url in UPSTREAM]
@@ -53,6 +57,7 @@ def text():
 def about(tag=''):
     """the credits for the About dialog, short enough to fit it: the projects by name; --credits and the file have the rest"""
     return (f'Version {VERSION}' + (f' ({tag})' if tag else '') + f'. Free and open-source under the {LICENCE}: {SOURCE}\n\n'
+            f'FE Edition is an unofficial Fire Emblem-focused fork of 3Dii U: {UPSTREAM_SOURCE}.\n\n'
             f'UI and art design by {DESIGN}. Virtual Console-style icon design by Walegy (issue #45). Code contributions by {CONTRIBUTORS}.\n\n'
             + RELEASE_CREDITS + '\n\n'
             'Built on 3dsrecomp by Nathan Soufflet (nathsou), devkitPro\'s devkitPPC and wut, CafeGLSL by Exzap, FFmpeg, '

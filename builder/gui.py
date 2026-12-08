@@ -33,6 +33,7 @@ import jingle
 import mods
 import multiplayer
 import pipeline
+import renderer_options
 import saveedit
 import saves
 import sounds
@@ -93,7 +94,7 @@ HELP = {
 # ---- settings, the PC's drives, and words for what was chosen
 def settings_file():
     base = os.environ.get('APPDATA') if WIN else os.path.join(os.path.expanduser('~'), '.config')
-    return os.path.join(base or HERE, APP, 'settings.json')
+    return os.path.join(base or HERE, credits.SETTINGS_NAME, 'settings.json')
 
 
 def covers_folder():
@@ -185,12 +186,13 @@ def faq_for(code):
 
 # ---- the compatibility list, fresh from GitHub: new playtests reach the window without a new app. Kept beside the settings with the app version
 # that fetched it, so a newer app starts again from the list it ships.
-COMPAT_URL = 'https://raw.githubusercontent.com/J-Glitch2502/3dii-u/main/builder/compat.json'
+COMPAT_URL = credits.SOURCE.replace('https://github.com/', 'https://raw.githubusercontent.com/', 1) + '/main/builder/compat.json'
+COMPAT_EDITION = 'fe-edition'
 HISTORY_MAX = 40  # builds the Builds page remembers
 
 
 def compat_cache():
-    return os.path.join(os.path.dirname(settings_file()), 'compat_latest.json')
+    return os.path.join(os.path.dirname(settings_file()), 'compat_fe_edition_latest.json')
 
 
 def cached_compat():
@@ -198,7 +200,8 @@ def cached_compat():
     try:
         with open(compat_cache(), encoding='utf-8') as f:
             kept = json.load(f)
-        if kept.get('app') == VERSION and isinstance(kept.get('compat'), dict):
+        if (kept.get('app') == VERSION and isinstance(kept.get('compat'), dict)
+                and kept['compat'].get('_edition') == COMPAT_EDITION):
             build_compat_list(kept['compat'])  # it still reads
             return kept['compat'], kept.get('fetched', '')
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -213,7 +216,7 @@ def fetch_compat(opener=None):
     with (opener or urllib.request.urlopen)(req, timeout=20) as r:
         data = r.read(4 << 20)
     compat = json.loads(data.decode('utf-8'))
-    if not isinstance(compat, dict) or not build_compat_list(compat):
+    if not isinstance(compat, dict) or compat.get('_edition') != COMPAT_EDITION or not build_compat_list(compat):
         raise ValueError('not a compatibility list')
     fetched = time.strftime('%Y-%m-%d %H:%M')
     os.makedirs(os.path.dirname(compat_cache()), exist_ok=True)
@@ -494,6 +497,11 @@ class App(QObject):
     vcMenuText, vcMenuReady, vcMenuPreview = _p(str, 'vcMenuText'), _p(bool, 'vcMenuReady'), _p(str, 'vcMenuPreview')  # the DS Virtual Console menu's folder, as the window says it
     menuShortcut = _p(str, 'menuShortcut')
     menuButtons = Property('QVariantList', lambda self: list(pipeline.MENU_BUTTONS), constant=True)
+    rendererProfile = _p(str, 'rendererProfile')
+    rendererResolved = _p(str, 'rendererResolved')
+    rendererBudget = _p(int, 'rendererBudget')
+    rendererMemory = _p(bool, 'rendererMemory')
+    rendererOptions = _p('QVariantList', 'rendererOptions')
     gameLanguage = _p(str, 'gameLanguage')
     gameLanguages = Property('QVariantList', lambda self: ['Console default', *pipeline.LANGUAGES], constant=True)
     language, languages = _p(str, 'language'), _p('QVariantList', 'languages')
@@ -566,6 +574,7 @@ class App(QObject):
         if type(saved_version) is not int or not 1 <= saved_version <= pipeline.wup_update.MAX_UPDATE_VERSION:
             saved_version = pipeline.wup_update.UPDATE_VERSION
         self._s = dict(wupBaseVersion=pipeline.wup_update.BASE_VERSION, wupUpdateVersion=saved_version, hasGame=False, gameName='', gameLanguage='', language='', languages=self.gameLanguages, maker='', badge='', known=False, icon='', meta='',
+                       rendererProfile='auto', rendererResolved='upstream', rendererBudget=128, rendererMemory=False, rendererOptions=renderer_options.rows(0, False),
                        menuStyle=self.st.get('menu_style') if self.st.get('menu_style') in ('classic', 'vc') else 'new',
                        vcMenuText='', vcMenuReady=False, vcMenuPreview='',
                        menuShortcut=shortcut if pipeline.valid_menu_shortcut(shortcut) else '',
@@ -778,6 +787,82 @@ class App(QObject):
         save_settings(self.st)
         self.set(artStyle=style)
 
+    def _renderer_state(self, profile, opts):
+        self._renderer_mask = opts.mask
+        self.set(rendererProfile=profile, rendererResolved=opts.profile,
+                 rendererBudget=opts.budget, rendererMemory=opts.memory, rendererOptions=renderer_options.rows(opts.mask, opts.memory))
+
+    def _load_renderer(self):
+        tid = f'{self.game.title_id:016x}'
+        stored = self.st.get('renderer_options', {})
+        value = stored.get(tid, {}) if isinstance(stored, dict) else {}
+        self._renderer_state(*renderer_options.saved(self.game.title_id, value))
+
+    def _store_renderer(self, profile, opts):
+        tid = f'{self.game.title_id:016x}'
+        if not isinstance(self.st.get('renderer_options'), dict):
+            self.st['renderer_options'] = {}
+        value = {'profile': profile}
+        if profile == 'custom':
+            value.update(mask=opts.mask, budget=opts.budget, memory=opts.memory)
+        self.st['renderer_options'][tid] = value
+        save_settings(self.st)
+        self._renderer_state(profile, opts)
+
+    @Slot(str)
+    def setRendererProfile(self, profile):
+        if not self.game or profile not in renderer_options.PROFILES or self.busy():
+            return
+        if profile == 'custom':
+            opts = renderer_options.resolve(self.game.title_id, profile,
+                self._renderer_mask if self._s['rendererResolved'] != 'upstream' else renderer_options.RPG_MASK,
+                self._s['rendererBudget'] if self._s['rendererResolved'] != 'upstream' else 96,
+                self._s['rendererMemory'] if self._s['rendererResolved'] != 'upstream' else True)
+        else:
+            opts = renderer_options.resolve(self.game.title_id, profile)
+        self._store_renderer(profile, opts)
+
+    @Slot(str, bool)
+    def setRendererOption(self, key, enabled):
+        if not self.game or self.busy() or self._s['rendererResolved'] == 'upstream' or key not in renderer_options.BITS:
+            return
+        if not self._s['rendererMemory'] and key in renderer_options.MEMORY_KEYS:
+            return
+        mask = renderer_options.toggle(self._renderer_mask, key, enabled)
+        self._store_renderer('custom', renderer_options.resolve(self.game.title_id, 'custom', mask, self._s['rendererBudget'], self._s['rendererMemory']))
+
+    @Slot(int)
+    def setRendererBudget(self, budget):
+        if not self.game or self.busy() or self._s['rendererResolved'] == 'upstream' or budget not in renderer_options.BUDGETS:
+            return
+        self._store_renderer('custom', renderer_options.resolve(self.game.title_id, 'custom', self._renderer_mask, budget, self._s['rendererMemory']))
+
+    @Slot(bool)
+    def setRendererMemory(self, enabled):
+        if not self.game or self.busy() or self._s['rendererResolved'] == 'upstream':
+            return
+        mask = self._renderer_mask
+        if enabled and not self._s['rendererMemory']:
+            mask |= renderer_options.MEMORY_MASK
+        self._store_renderer('custom', renderer_options.resolve(self.game.title_id, 'custom', mask, self._s['rendererBudget'], enabled))
+
+    @Slot()
+    def exportRendererOptions(self):
+        if not self.game or self.busy() or self._s['rendererResolved'] == 'upstream':
+            return
+        path, _ = QFileDialog.getSaveFileName(None, 'Export renderer restart settings',
+                                              'renderer-options.txt', 'Text file (*.txt)')
+        if not path:
+            return
+        try:
+            with open(path, 'w', encoding='ascii', newline='\n') as out:
+                out.write(renderer_options.startup_text(self._renderer_mask, self._s['rendererBudget']))
+        except OSError as e:
+            self.tell('Could not export renderer settings', str(e), 'error')
+            return
+        self.tell('Renderer restart settings exported',
+                  'For a game already built with the RPG renderer, put this file (named renderer-options.txt) in its Wii U common save directory. Restart the game. Enhanced memory management is a build-time choice and cannot be changed by this file. Remove the file to restore the embedded build defaults.')
+
     @Slot(str)
     def setGameLanguage(self, language):
         if not self.game:
@@ -959,6 +1044,7 @@ class App(QObject):
             self.tell('Couldn\'t read this game', str(e), 'error')
             return
         self.game, self.update, self.dlc, self.mod = d, None, None, None
+        self._load_renderer()
         remembered = dict(self.st.get('extras', {}).get(f'{d.title_id:016x}', {}))
         language = self.st.get('game_languages', {}).get(f'{d.title_id:016x}')
         info = pipeline.profile_for(d) or pipeline.derived(d)
@@ -1085,7 +1171,7 @@ class App(QObject):
                 f'{"Windows" if WIN else sys.platform}\n**When:** {h.get("when", "")}\n\n**What the build said:**\n```\n{private(h.get("detail", ""))}\n```\n\n'
                 '**What happened:**\n\n(Attach the build log from the Builds page if you can.)\n')
         from PySide6.QtGui import QDesktopServices
-        QDesktopServices.openUrl(QUrl('https://github.com/J-Glitch2502/3dii-u/issues/new?' + urlencode(dict(title=f'Build failed: {h.get("name", "")}', body=body))))
+        QDesktopServices.openUrl(QUrl(credits.SOURCE + '/issues/new?' + urlencode(dict(title=f'Build failed: {h.get("name", "")}', body=body))))
 
     @Slot(str)
     def rebuildGame(self, path):
@@ -1163,6 +1249,9 @@ class App(QObject):
         tid = f'{self.game.title_id:016x}'
         self.st.get('extras', {}).pop(tid, None)
         self.st.get('game_languages', {}).pop(tid, None)
+        if isinstance(self.st.get('renderer_options'), dict):
+            self.st['renderer_options'].pop(tid, None)
+        self._load_renderer()
         for kind in ('update', 'dlc', 'mod'):
             self.set_extra(kind, None)
         save_settings(self.st)
@@ -2292,6 +2381,7 @@ class App(QObject):
         card = self._s['target'] == 'card'
         argv += ['--game', self.game.path, '--output-format', self._s['outputFormat'],
                  '--card' if self._s['target'] == 'card' else '--out', dest, '--keys', self.st['keys']]
+        argv += renderer_options.command_args(self._s['rendererProfile'], getattr(self, '_renderer_mask', 0), self._s['rendererBudget'], self._s['rendererMemory'])
         if self._s['outputFormat'] != 'homebrew': argv += ['--otp', self.st['otp']]
         if self._s['outputFormat'] == 'wup':
             argv += ['--wup-base-version', str(self._s['wupBaseVersion'])]
@@ -2577,7 +2667,7 @@ def create(argv=None):
     qt.setWindowIcon(QIcon(QPixmap.fromImage(draw_icon(256))))
     if WIN:
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('3DiiU.Builder')  # the taskbar shows this app's icon, not Python's
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('3DiiU.Builder.FEEdition')  # the taskbar shows this app's icon, not Python's
     state = App()
     qt.applicationStateChanged.connect(state.came_back)
     engine = QQmlApplicationEngine()

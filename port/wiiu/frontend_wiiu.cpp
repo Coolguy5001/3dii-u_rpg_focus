@@ -1,3 +1,7 @@
+// Strict reference profile: compile the preserved upstream translation unit.
+#if defined(THREEDII_RPG_REFERENCE) || (defined(THREEDII_RPG_MEMORY) && !THREEDII_RPG_MEMORY)
+#include "frontend_wiiu_upstream_reference.inc"
+#else
 // The Wii U frontend: guest threads share core 1 (the 2 MB L2), the GPU work runs on core 2, input and audio on core 0.
 // VBlank timing mirrors runtime/frontend.cpp. Files: the game in the title's content, saves in the title's save storage on the console (save_storage.cpp); the log goes to the PC over the network (net_console.cpp).
 #include <coreinit/context.h>
@@ -1520,3 +1524,5 @@ int main(int argc, char **argv) {
     _exit(0);
     return 0;
 }
+
+#endif // THREEDII_RPG_REFERENCE

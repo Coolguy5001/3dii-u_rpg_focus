@@ -82,6 +82,10 @@ try:
 
     # the compatibility list from GitHub: read, kept with this app's version, read back; a wrong one is refused and nothing kept
     compat = json.load(open(os.path.join(HERE, 'compat.json'), encoding='utf-8'))
+    assert compat['_edition'] == 'fe-edition'
+    for tid in ('00040000000A0500', '0004000000179800'):
+        assert compat['_wiiu'][tid]['status'] == 'Plays' and 'FE optimized' in compat['_wiiu'][tid]['note']
+        assert tid not in compat, 'Display-only FE reports must not change build recipes'
     compat['0004000000033600']['status'] = 'Plays'
 
     class Reply(io.BytesIO):
@@ -90,6 +94,7 @@ try:
 
         def __exit__(self, *a):
             return False
+    assert gui.COMPAT_URL == 'https://raw.githubusercontent.com/Coolguy5001/3dii-u_rpg_focus/main/builder/compat.json'
     got, when = gui.fetch_compat(lambda req, timeout: Reply(json.dumps(compat).encode()))
     assert got == compat and when
     assert gui.cached_compat() == (compat, when)
@@ -104,6 +109,12 @@ try:
     try:
         gui.fetch_compat(lambda req, timeout: Reply(b'[1, 2]'))
         raise AssertionError('a list that is no list was taken')
+    except ValueError:
+        pass
+    assert not os.path.exists(gui.compat_cache())
+    try:
+        gui.fetch_compat(lambda req, timeout: Reply(json.dumps({k:v for k,v in compat.items() if k != '_edition'}).encode()))
+        raise AssertionError('unbranded catalog accepted')
     except ValueError:
         pass
     assert not os.path.exists(gui.compat_cache())

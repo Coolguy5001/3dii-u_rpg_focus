@@ -39,6 +39,7 @@ import mods  # noqa: E402
 import shaderlogs  # noqa: E402
 import homebrew  # noqa: E402
 import wup_update  # noqa: E402
+import renderer_options  # noqa: E402
 import user_files  # noqa: E402
 from objcache import _checked, workspace_lock  # noqa: E402
 
@@ -350,6 +351,11 @@ def main():
     ap.add_argument('--mixed', action='store_true', help='fast code with only the video decoder in safe mode; selected automatically for tested base editions')
     ap.add_argument('--cold', action='store_true', help="for the checks: build it as a game nobody has built before, with none of this PC's lists of "
                                                         'its code and shaders (tools/check_ports.py --cold)')
+    ap.add_argument('--renderer-profile', choices=renderer_options.PROFILES, default='auto',
+                    help='auto: RPG optimizations for tested US Fire Emblem titles, upstream renderer otherwise')
+    ap.add_argument('--renderer-options', type=lambda n: int(n, 0), help='custom renderer bitmask (see renderer_options.py)')
+    ap.add_argument('--renderer-memory', choices=('on', 'off'), help='compile enhanced memory management (custom profile only)')
+    ap.add_argument('--renderer-budget', type=int, choices=renderer_options.BUDGETS, help='custom texture budget in MiB')
     ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) // 2))
     a = ap.parse_args()
     if a.output_format == 'wup' and not 0 <= a.wup_base_version <= wup_update.MAX_UPDATE_VERSION:
@@ -651,7 +657,14 @@ def build(a):
                 if r.returncode:
                     fail(f'{tool} failed')
 
-    args = types.SimpleNamespace(jobs=a.jobs, force=False, extra_flags='-DRECOMP_CLASSIC_MENU' if a.menu_style == 'classic' else None, only=None, opt=None)
+    try:
+        renderer = renderer_options.resolve(game.title_id, a.renderer_profile, a.renderer_options, a.renderer_budget,
+                                            None if a.renderer_memory is None else a.renderer_memory == 'on')
+    except ValueError as e:
+        fail(str(e))
+    print(f'Renderer: {renderer.profile}; mask {renderer.mask}; enhanced memory {renderer.memory}; starting texture budget {renderer.budget} MiB', flush=True)
+    extra_flags = renderer.flags() + (['-DRECOMP_CLASSIC_MENU'] if a.menu_style == 'classic' else [])
+    args = types.SimpleNamespace(jobs=a.jobs, force=False, extra_flags=' '.join(extra_flags), only=None, opt=None)
     original_stdout = sys.stdout
     sys.stdout = held = Held(Watch(original_stdout, PROGRESS), b3.context)
     shader_stop = []
