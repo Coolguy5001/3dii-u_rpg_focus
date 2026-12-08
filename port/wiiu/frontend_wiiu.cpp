@@ -736,8 +736,13 @@ static char *put_hex(char *p, u32 v) {
     return p;
 }
 
-static void report_stuck(const char *what) {
-    static char msg[2048];
+// Latest sampled values only: never call mallinfo or an exp-heap API from
+// report_stuck, since the failing thread may hold a heap lock.
+static std::atomic<u32> oom_sample_frame{0}, oom_arena_kb{0}, oom_used_kb{0};
+static std::atomic<u32> oom_free_kb{0}, oom_lent_free_kb{0}, oom_lent_max_kb{0};
+
+static void report_stuck(const char *what, bool oom = false) {
+    static char msg[3072];
     char *p = put_text(msg, what);
     p = put_text(p, "\nPlease send a photo of this screen.\nStage: ");
     p = put_text(p, trace_stage);
@@ -753,6 +758,32 @@ static void report_stuck(const char *what) {
     p = put_text(p, "shaders ");
     p = put_hex(p, wiiu::last_vs);
     p = put_hex(p, wiiu::last_ps);
+    if (oom && kMeasure) {
+        p = put_text(p, "\nheap sample frame / KB (hex) ");
+        p = put_hex(p, oom_sample_frame.load(std::memory_order_relaxed));
+        p = put_text(p, "\narena/used/free ");
+        p = put_hex(p, oom_arena_kb.load(std::memory_order_relaxed));
+        p = put_hex(p, oom_used_kb.load(std::memory_order_relaxed));
+        p = put_hex(p, oom_free_kb.load(std::memory_order_relaxed));
+        p = put_text(p, "\nlent free/max256 ");
+        p = put_hex(p, oom_lent_free_kb.load(std::memory_order_relaxed));
+        p = put_hex(p, oom_lent_max_kb.load(std::memory_order_relaxed));
+        // Capture the failing thread's live stack, not just its last saved OSContext.
+        // Bound by the OS thread stack and require a monotonic backchain.
+        p = put_text(p, "\nOOM live callers ");
+        const auto *thread = OSGetCurrentThread();
+        u32 sp;
+        asm volatile("mr %0,1" : "=r"(sp));
+        const u32 low = (u32)thread->stackEnd, high = (u32)thread->stackStart;
+        for (u32 n = 0; n < 12 && high >= 8 && sp >= low && sp <= high - 8 && !(sp & 3); ++n) {
+            const auto *f = (const u32 *)sp;
+            p = put_hex(p, f[1]);
+            if (f[0] <= sp) break;
+            sp = f[0];
+        }
+        p = put_text(p, "\nOOM thread ");
+        p = put_hex(p, (u32)(uintptr_t)OSGetCurrentThread());
+    }
     p = put_text(p, "\nfile op ");
     const u32 op_now = file_op;
     p = put_hex(p, op_now);
@@ -913,9 +944,21 @@ static int card_thread(int, void *) {
             wiiu::fs_end();
             wiiu::save_dirty();
         }
-        if (kMeasure && pass % 300 == 0) {
+        if (kMeasure && (pass == 1 || pass % 50 == 0)) {
             const struct mallinfo m = mallinfo();
+            const auto h = mem::host_heap_stats();
+            const u32 frame = (u32)g_frame;
+            oom_arena_kb.store((u32)m.arena >> 10, std::memory_order_relaxed);
+            oom_used_kb.store((u32)m.uordblks >> 10, std::memory_order_relaxed);
+            oom_free_kb.store((u32)m.fordblks >> 10, std::memory_order_relaxed);
+            oom_lent_free_kb.store(h.free_bytes >> 10, std::memory_order_relaxed);
+            oom_lent_max_kb.store(h.largest_256 >> 10, std::memory_order_relaxed);
+            oom_sample_frame.store(frame, std::memory_order_relaxed);
             LOG("[wiiu] memory: %u KB in use, %u KB taken from the system, top at %p\n", (u32)m.uordblks >> 10, (u32)m.arena >> 10, sbrk(0));
+            LOG("[heap-pressure] C heap free %u KB, free chunks %u, top releasable %u KB; borrowed capacity %u KB free %u KB largest align256 %u KB\n",
+                (u32)m.fordblks >> 10, (u32)m.ordblks, (u32)m.keepcost >> 10, h.capacity >> 10, h.free_bytes >> 10, h.largest_256 >> 10);
+            LOG("[heap-pressure] host_alloc borrowed successes %u, standard successes %u, failures %u, last failed bytes %u align %u\n",
+                h.borrowed_ok, h.fallback_ok, h.failures, h.last_failed_size, h.last_failed_align);
         }
         wiiu::save_flush(false);
         // a live.txt means a test run, likely in Cemu, which gets killed rather than quit
@@ -1297,7 +1340,7 @@ int main(int argc, char **argv) {
     OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_ISI, on_isi);
     OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_PROGRAM, on_program);
     // both end in abort otherwise, which on a console stops everything with nothing on the screen
-    std::set_new_handler([] { report_stuck("Out of memory."); });
+    std::set_new_handler([] { report_stuck("Out of memory.", true); });
     std::set_terminate([] { report_stuck("The game stopped: terminate."); });
     g_fatal_hook = [](const char *m) {
         let_card_catch_up();

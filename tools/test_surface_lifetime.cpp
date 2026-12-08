@@ -125,6 +125,13 @@ static bool left_done, right_follows_left, skip_seen;
 static bool gxt() { return false; }
 static void gx2_flush_cpu_batch() {}
 static bool linear_copy_on_gpu(u32, u32, u32, u32, u32) { return false; }
+// GPU copy dispatch is outside this fixture: decline to exercise the legacy layout path.
+static constexpr bool gpu_copy_rect_enabled = true, gapped_copy_enabled = true;
+static bool copy_gpu_tile_rectangle(u32, u32, u32, u32, u32) { return false; }
+static bool gapped_tile_copy(u32, u32, u32, u32, u32) { return false; }
+static bool track_copy_lifecycle = true;
+static u32 surface_lifecycle_stale_transfers;
+namespace wiiu { static bool menu_open() { return false; } }
 static bool tile_run_copy(u32, u32, u32, u32, u32) { return false; }
 static std::array<u32, 2> copy_size;
 static Surface copy_target;

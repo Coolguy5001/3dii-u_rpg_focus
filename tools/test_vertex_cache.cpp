@@ -42,7 +42,19 @@ struct Surface { bool in_list, was_sampled; u32 addr; u32 bytes() const { return
 std::vector<Surface *> read_targets;
 namespace surface_readback { int owned(const Surface &, int) { return 0; } }
 int surfaces;
-void write_back(Surface &, int) {}
+enum class ReadbackReason : u32 { guest, texture, reload, retire, transfer, list, cpu_read };
+void write_back(Surface &, int, ReadbackReason reason) { assert(reason == ReadbackReason::list); }
+using OSTime = u64;
+u64 profile_clock_calls;
+OSTime prof_now() { ++profile_clock_calls; return 0; }
+OSTime OSGetSystemTime() { return 0; }
+bool reuse_renderer_allocations, validate_raw_vertex_copy, bypass_vertex_pool, profile_vertex_details, profile_readback_details;
+u32 vertex_pool_reuses, vertex_pool_new;
+u64 vertex_exact_checks, vertex_exact_hits, vertex_exact_new, vertex_exact_bytes, vertex_exact_ticks;
+u64 vertex_marked, vertex_dirty_hits;
+u64 vertex_fill_ticks, vertex_flush_ticks, vertex_alloc_ticks, vertex_build_hash_ticks, vertex_streamed;
+u64 vertex_stream_count[8], vertex_stream_bytes[8], vertex_stream_ticks[8], vertex_stream_reason[3];
+void readback_request(ReadbackReason reason, u32) { assert(reason == ReadbackReason::list); }
 void mark_textures(u32, u32, bool) {}
 void GX2Flush() {}
 
@@ -50,7 +62,10 @@ void GX2Flush() {}
 
 void clear() {
     for (auto &entry : vtx_cache) free(entry.second.buf);
-    for (auto &entry : vtx_retired) free(entry.first);
+    for (auto &entry : vtx_retired) free(entry.ptr);
+    vertex_pool_drain();
+    vertex_shadow_bytes = 0;
+    vtx_drop_all = false;
     vtx_cache.clear(); vtx_retired.clear(); ring_used = 0;
     vtx_cache_size = st_vtx_hits = st_vtx_misses = 0;
     hash_calls = hash_reads = flush_bytes = fill_calls = 0;
@@ -197,6 +212,42 @@ int main(int argc, char **) {
     assert(vtx_cache_size == large.size() + 64 && ring_used == before_outline);
     clear();
 #endif
+
+    // Check the same cache semantics with detailed profiling on and off.
+    for (bool detailed : {false, true}) {
+        // Exercise the tested memory-pool and immutable-copy policies as well.
+        clear(); reuse_renderer_allocations = validate_raw_vertex_copy = true;
+        profile_vertex_details = detailed;
+        profile_clock_calls = vertex_dirty_hits = 0;
+        std::vector<u8> direct_source(128, 0x39);
+        copy(0x20004000, direct_source.data()); // first use streams
+        const u8 *direct_old = copy(0x20004000, direct_source.data());
+        assert(vtx_cache_size == 256 && hash_calls == 0);
+        vtx_invalidate(0x20004000, 64);
+        assert(copy(0x20004000, direct_source.data()) == direct_old);
+        assert((vertex_dirty_hits != 0) == detailed && hash_calls == 0);
+        direct_source[0] = 0x55;
+        vtx_invalidate(0x20004000, 1);
+        const u8 *direct_new = copy(0x20004000, direct_source.data());
+        assert(direct_new != direct_old && direct_new[0] == 0x55 && direct_old[0] == 0x39);
+        assert(!vtx_retired.empty());
+        st_flips += 3; vtx_cache_flip();
+        assert(!vtx_retired.empty() && vertex_pool_bytes == 0);
+        ++st_flips; vtx_cache_flip();
+        assert(vtx_retired.empty() && vertex_pool_bytes == 256);
+        vtx_invalidate(0, ~0u);
+        assert(vtx_cache.empty() && vtx_cache_size == 0);
+        assert((profile_clock_calls != 0) == detailed);
+        // A heap allocation failure must still be counted in either mode.
+        const u64 failures_before = vertex_stream_reason[2];
+        vertex_pool_drain();
+        fail_alloc = true;
+        assert(copy(0x20008000, direct_source.data())[0] == 0x55);
+        assert(copy(0x20008000, direct_source.data())[0] == 0x55);
+        assert(vertex_stream_reason[2] == failures_before + 1);
+        clear(); reuse_renderer_allocations = validate_raw_vertex_copy = profile_vertex_details = false;
+    }
+    puts("vertex cache: immutable-copy validation and delayed allocation reuse passed");
 
     if (argc > 1) {
         // 256 arrays of 3000 16-byte vertices, four draws each: 46.9 MiB copied per list with cache off.

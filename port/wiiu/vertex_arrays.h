@@ -68,4 +68,58 @@ inline void copy_vertex_array(u8 *dst, const u8 *src, const VertexArray &a, u32 
     }
     for (u32 v = 0; v < vertices; v++) memcpy(dst + v * slot, src + v * a.stride, std::min(slot, bytes - v * a.stride));
 }
+// Private, word-aligned slots for integer attributes that cross a fetch word.
+// Copy only the actual attribute bytes, zero the unused lanes. Keep guest
+// little-endian component order; GX2's scaled integer fetch does conversion.
+template <u32 N, u32 Slot>
+inline void pack_integer_slots(u8 *dst, const u8 *src, u32 stride, u32 count) {
+    static_assert(N <= Slot);
+    for (u32 v = 0; v < count; ++v, dst += Slot, src += stride) {
+        memcpy(dst, src, N);
+        if constexpr (N < Slot) memset(dst + N, 0, Slot - N);
+    }
+}
+inline void pack_integer_attribute(u8 *dst, const u8 *src, u32 stride, u32 count, u32 fmt, u32 elems) {
+    if (fmt == 2) {
+        switch (elems) {
+        case 1: return pack_integer_slots<2, 8>(dst, src, stride, count);
+        case 2: return pack_integer_slots<4, 8>(dst, src, stride, count);
+        case 3: return pack_integer_slots<6, 8>(dst, src, stride, count);
+        case 4: return pack_integer_slots<8, 8>(dst, src, stride, count);
+        }
+    } else {
+        switch (elems) {
+        case 1: return pack_integer_slots<1, 4>(dst, src, stride, count);
+        case 2: return pack_integer_slots<2, 4>(dst, src, stride, count);
+        case 3: return pack_integer_slots<3, 4>(dst, src, stride, count);
+        case 4: return pack_integer_slots<4, 4>(dst, src, stride, count);
+        }
+    }
+}
+
+// Specialize the common repacked slot sizes so the compiler sees a constant
+// memcpy size. The final short slots follow exactly the old bounds and writes.
+template <u32 Slot>
+inline void copy_vertex_slots(u8 *dst, const u8 *src, const VertexArray &a, u32 vertices, u32 bytes) {
+    for (u32 v = 0; v < vertices; ++v) {
+        const u32 remaining = bytes - v * a.stride;
+        if (remaining >= Slot) memcpy(dst + v * Slot, src + v * a.stride, Slot);
+        else memcpy(dst + v * Slot, src + v * a.stride, remaining);
+    }
+}
+inline void copy_vertex_array_fixed(u8 *dst, const u8 *src, const VertexArray &a, u32 vertices) {
+    const u32 bytes = vertex_array_bytes(a, vertices), slot = gpu_stride(a.stride);
+    if (slot == a.stride) { memcpy(dst, src, bytes); return; }
+    switch (slot) {
+    case 4: return copy_vertex_slots<4>(dst, src, a, vertices, bytes);
+    case 8: return copy_vertex_slots<8>(dst, src, a, vertices, bytes);
+    case 12: return copy_vertex_slots<12>(dst, src, a, vertices, bytes);
+    case 16: return copy_vertex_slots<16>(dst, src, a, vertices, bytes);
+    case 20: return copy_vertex_slots<20>(dst, src, a, vertices, bytes);
+    case 24: return copy_vertex_slots<24>(dst, src, a, vertices, bytes);
+    case 28: return copy_vertex_slots<28>(dst, src, a, vertices, bytes);
+    case 32: return copy_vertex_slots<32>(dst, src, a, vertices, bytes);
+    default: return copy_vertex_array(dst, src, a, vertices);
+    }
+}
 }  // namespace gpu

@@ -56,6 +56,13 @@ def surface_readback():
     return [build3ds.HOST_CXX + ['-std=c++20', '-O1', '-w', f'-I{build3ds.PORT}/wiiu', '-static', ROOT + '/tools/test_surface_readback.cpp', '-lpthread', '-o', exe], [exe], [sys.executable, ROOT + '/tools/test_surface_lifetime.py']]
 
 
+def paired_readback():
+    """Ownership equivalence and eligibility for paired readback."""
+    exe = build3ds.WORK + '/selftest/test_paired_readback.exe'
+    os.makedirs(os.path.dirname(exe), exist_ok=True)
+    return [build3ds.HOST_CXX + ['-std=c++20', '-O1', f'-I{build3ds.PORT}/wiiu', '-static', ROOT + '/tools/test_paired_readback.cpp', '-lpthread', '-o', exe], [exe]]
+
+
 def shader_native_cache():
     exe = build3ds.WORK + '/selftest/test_shader_native_cache.exe'
     os.makedirs(os.path.dirname(exe), exist_ok=True)
@@ -302,6 +309,8 @@ def main():
         'screen layouts': screen_layouts(),
         'depth viewport': depth_viewport(),
         'surface readback': surface_readback(),
+        'paired readback': paired_readback(),
+        'GPU copy eligibility': [[py, ROOT + '/tools/test_gpu_copy_eligibility.py']],
         'Mii selection': mii_selection(),
         'APT Mii QR': apt_mii_qr(),
         'Wii U Mii database and picker': [[py, ROOT + '/tools/test_wiiu_miis.py']],

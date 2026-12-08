@@ -41,6 +41,7 @@ static std::vector<std::unique_ptr<Tex>> textures;
 static std::map<u32, Tex *> tex_index;
 static u32 tex_key(u32 addr, u32, u32, u32, u32) { return addr; }
 static unsigned freed_images, allocation_attempts;
+namespace wiiu { static void note(const char *, ...) {} }
 namespace mem {
 static void host_free(void *p) { if (p) ++freed_images; }
 }
@@ -49,9 +50,9 @@ static void *test_allocate(u32, u32) {
     return freed_images >= 3 ? &image : nullptr;
 }
 #define memalign test_allocate
-''' + source[source.index('struct LutTex {'):source.index('constexpr u32 LIGHT_POOL')] + function(source, 'bool find_lut(') + '\n' + function(source, 'u64 trim_idle_textures(u32 wanted, bool exhaust) {') + r'''
+''' + function(source, 'struct LutTex {') + ';\n' + function(source, 'bool find_lut(') + '\n' + function(source, 'u64 trim_idle_textures(u32 wanted, bool exhaust) {') + r'''
 static void relieve_memory(u32 wanted) { draw_done(); trim_idle_textures(wanted, false); }
-''' + function(source, 'void *gpu_memalign(') + r'''
+''' + function(source, 'void *gpu_memalign(u32 align, u32 size) {') + r'''
 static void pressure_retry() {
     use_counter = 10;
     for (u32 i = 0; i < 4; ++i) {

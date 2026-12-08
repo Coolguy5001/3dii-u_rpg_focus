@@ -91,6 +91,12 @@ void lend(u32 from, u32 to);
 bool lent(u32 addr, u32 size);          // whether a guest range reaches into it
 void *host_alloc(u32 align, u32 size);  // from that stretch, or from the heap once it's full; nullptr when neither has it
 void host_free(void *p);
+// Measuring builds: sample the borrowed heap outside the allocation/fatal paths.
+struct HostHeapStats {
+    u32 capacity, free_bytes, largest_256;
+    u32 borrowed_ok, fallback_ok, failures, last_failed_size, last_failed_align;
+};
+HostHeapStats host_heap_stats();
 #else
 inline bool lent(u32, u32) { return false; }
 #endif

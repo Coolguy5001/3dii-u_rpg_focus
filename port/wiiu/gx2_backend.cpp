@@ -68,6 +68,7 @@
 #include "index_ranges.h"
 #include "darkmoon_policy.h"
 #include "surface_readback.h"
+#include "paired_readback.h"
 #include "settings.h"
 #include "save_backup.h"
 #include "overlay_rows.h"
@@ -101,6 +102,12 @@ static void relieve_mem1();  // fast memory found full the first time (beside tv
 }
 
 namespace gpu {
+static void mark_textures(u32 paddr, u32 size, bool definite);
+void metal_guest_read(u32 paddr, u32 size);
+// Internal callers carry their reason without changing the public GPU interface.
+enum class ReadbackReason : u32 { guest, texture, reload, retire, transfer, list, cpu_read };
+static void metal_guest_read_reason(u32 paddr, u32 size, ReadbackReason reason);
+static bool prepare_split_mip(u32 addr, u32 w, u32 h, u32 fmt, u32 levels);
 u64 shipped_set_id;  // which shipped set this build has (a hash of shaders.idx): the console's own compile cache goes with it (shader_compile.cpp)
 namespace {
 
@@ -308,6 +315,10 @@ inline u32 swap_float(float f) {
 }
 
 // ---------------------------------------------------------------- shaders
+// Count actually loaded shader programs, not the number of lookup keys.
+u32 memory_vs_loads, memory_ps_loads, memory_fetch_loads;
+u64 memory_vs_bytes, memory_ps_bytes, memory_fetch_bytes;
+void *gpu_memalign(u32 align, u32 size);
 struct VsEntry {
     GX2VertexShader *shader = nullptr;
     u32 index = 0, inputs = 0;
@@ -389,8 +400,10 @@ GX2PixelShader *uber_for(const DrawState &ds) {
                 if (it == material_fallbacks.end()) continue;
                 auto &entry = it->second;
                 if (!entry.shader) {
+                    wiiu::note("loading material PS %u", entry.index);
                     entry.shader = WHBGfxLoadGFDPixelShader(entry.index, bounded_ps_gsh);
                     if (!entry.shader) FATAL("cannot load material fallback %u\n", entry.index);
+                    ++memory_ps_loads; memory_ps_bytes += entry.shader->size;
                     generic_pixel_shaders.insert(entry.shader);
                     material_pixel_shaders.insert(entry.shader);
                     if (tier == 0) lighting_pixel_shaders.insert(entry.shader);
@@ -403,8 +416,9 @@ GX2PixelShader *uber_for(const DrawState &ds) {
         const u32 index = ps_uber_bounded_index[ds.lighting != 0][mask][ds.tev_count][bucket];
         if (bounded_ps_gsh && index != MISSED) {
             if (!p) {
+                wiiu::note("loading bounded PS %u", index);
                 p = WHBGfxLoadGFDPixelShader(index, bounded_ps_gsh);
-                generic_pixel_shaders.insert(p);
+                if (p) { ++memory_ps_loads; memory_ps_bytes += p->size; generic_pixel_shaders.insert(p); }
             }
             if (!p) FATAL("cannot load bounded fallback %u\n", index);
             return p;
@@ -551,16 +565,20 @@ GX2VertexShader *load_vs(u32 index) {
         if (kMeasure) st_shipped_vs_reuses++;
         return s;
     }
+    wiiu::note("loading VS %u, %u program bytes", index, (u32)gfd_vs[index].prog_len);
     const auto &one = gfd_one(gfd_vs[index]);
     s = WHBGfxLoadGFDVertexShader(0, one.data());
     if (!s) FATAL("cannot load vertex shader %u\n", index);
+    ++memory_vs_loads; memory_vs_bytes += s->size;
     return s;
 }
 GX2PixelShader *load_ps(u32 index) {
     wiiu::last_ps = index;
     if (index & EXTRA_PS_INDEX) {
+        wiiu::note("loading extra PS %u", index & ~EXTRA_PS_INDEX);
         GX2PixelShader *shader = WHBGfxLoadGFDPixelShader(index & ~EXTRA_PS_INDEX, extra_ps_gsh);
         if (!shader) FATAL("cannot load extra pixel shader %u\n", index);
+        ++memory_ps_loads; memory_ps_bytes += shader->size;
         return shader;
     }
     if (index >= gfd_ps.size()) FATAL("no pixel shader %u\n", index);
@@ -570,9 +588,11 @@ GX2PixelShader *load_ps(u32 index) {
         if (kMeasure) st_shipped_ps_reuses++;
         return s;
     }
+    wiiu::note("loading PS %u, %u program bytes", index, (u32)gfd_ps[index].prog_len);
     const auto &one = gfd_one(gfd_ps[index]);
     s = WHBGfxLoadGFDPixelShader(0, one.data());
     if (!s) FATAL("cannot load pixel shader %u\n", index);
+    ++memory_ps_loads; memory_ps_bytes += s->size;
     return s;
 }
 
@@ -946,10 +966,13 @@ GX2FetchShader *get_fetch(const FetchKey &k) {
     if (last && last->first == k) return last->second.get();
     auto it = fetch_shaders.find(k);
     if (it == fetch_shaders.end()) {
+        const u32 size = GX2CalcFetchShaderSizeEx(k.count, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
+        wiiu::note("allocating fetch shader %u bytes", size);
         auto fs = std::make_unique<GX2FetchShader>();
         memset(fs.get(), 0, sizeof(GX2FetchShader));
-        const u32 size = GX2CalcFetchShaderSizeEx(k.count, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
-        void *mem = memalign(GX2_SHADER_PROGRAM_ALIGNMENT, size);
+        void *mem = gpu_memalign(GX2_SHADER_PROGRAM_ALIGNMENT, size);
+        if (!mem) FATAL("out of memory for a %u byte fetch shader\n", size);
+        ++memory_fetch_loads; memory_fetch_bytes += size;
         GX2InitFetchShaderEx(fs.get(), (u8 *)mem, k.count, k.s, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
         GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, mem, size);
         it = fetch_shaders.emplace(k, std::move(fs)).first;
@@ -1030,6 +1053,29 @@ GX2ContextState *ctx;
 GX2DepthBuffer scratch_depth;
 bool frame_started;
 
+// Restore coherence for small tiled RGBA8 targets. Prepare the guest
+// bytes before texture decoding, then seed the target before its next draw.
+bool reload_small_targets;
+Surface *pending_target_reload;
+u32 target_reload_prepared, target_reload_uploaded, target_reload_failed, target_reload_materialized;
+// Reuse allocations to reduce churn without changing surface ownership.
+bool reuse_renderer_allocations;
+// Raw vertex arrays can validate against their existing GPU-readable copy.
+bool validate_raw_vertex_copy, bypass_vertex_pool;
+u64 vertex_exact_checks, vertex_exact_hits, vertex_exact_new, vertex_exact_bytes, vertex_exact_ticks;
+u64 vertex_marked, vertex_dirty_hits;
+u64 vertex_fill_ticks, vertex_flush_ticks, vertex_alloc_ticks, vertex_build_hash_ticks, vertex_streamed;
+// Profile vertex streams independently of cache and layout choices.
+bool profile_vertex_details, compact_integer_fetch, repack_fixed_vertices;
+bool profile_readback_details;
+// Direct owned-tile publication and paired alias staging have separate guards.
+bool direct_owned_tile_readback, paired_surface_readback;
+u64 direct_readback_calls, direct_readback_bytes, paired_readback_count, paired_readback_tail_bytes, paired_readback_alloc_fail;
+u64 vertex_stream_count[8], vertex_stream_bytes[8], vertex_stream_ticks[8], vertex_stream_reason[3];
+u64 vertex_layout_rejected[4], vertex_layout_forced[4], vertex_layout_packed[3];
+u32 vertex_pool_reuses, vertex_pool_new, reuse_scratch_reuses;
+
+
 bool state_sent_valid;   // set_state's record of what it last sent still holds (StateSent)
 
 #ifdef GX2_JUNK  // test builds: fresh host memory filled with noise, as a console's is, so that Cemu shows what starts uninitialized. 1 surfaces, 2 textures, 4 the ring
@@ -1063,6 +1109,8 @@ static u64 trim_idle_textures(u32 wanted, bool exhaust);
 void *gpu_memalign(u32 align, u32 size) {
     void *p = memalign(align, size);
     if (!p) {
+        wiiu::note("GPU allocation failed: %u bytes align %u", size, align);
+        LOG("[renderer-memory] GPU allocation failed: %u bytes align %u\n", size, align);
         relieve_memory(size);
         p = memalign(align, size);
         // Cache eviction can free enough bytes without making an aligned block large enough.
@@ -1089,6 +1137,7 @@ void *alloc_surface_mem(u32 size, u32 align, bool &mem1, bool want_mem1) {
         }
     }
     mem1 = false;
+    wiiu::note("allocating MEM2 surface %u bytes align %u", size, align);
     void *p = gpu_memalign(align, size);
     if (!p) FATAL("out of memory for a %u byte surface\n", size);
     return for_gpu_writes(junk(p, size, 1), size);
@@ -1169,7 +1218,7 @@ constexpr u32 surface_comp_map(u32 fmt) { return 0x00010200 | (color_has_alpha(f
 // depth buffer's memory with targets this draws at different scales. linear: a display transfer's picture in rows (Surface::linear), which no
 // draw can go into.
 Surface *get_surface(u32 addr, u32 w, u32 h, u32 fmt, bool depth, const Surface *scale_as = nullptr, const DrawState *first = nullptr, const Surface *with = nullptr,
-                     bool linear = false) {
+                     bool linear = false, bool optional_copy = false) {
     for (auto &s : surfaces)
         if (s->addr == addr && s->w == w && s->h == h && s->depth == depth && (!with || (s->base_sx == with->base_sx && s->base_sy == with->base_sy))) {
             if (!depth && color_has_alpha(s->fmt) != color_has_alpha(fmt)) {
@@ -1208,6 +1257,7 @@ Surface *get_surface(u32 addr, u32 w, u32 h, u32 fmt, bool depth, const Surface 
     s->row0 = s->sh - (u32)(h * s->sy);
     // copies and pictures in rows go in MEM2: fast memory is for the targets a game draws into (Metroid's four copies are 4.5 MB each)
     const bool screen = s->sy > 1 && !scale_as && !linear;
+    if (optional_copy && (depth || screen)) return nullptr;
     if (depth) {
         memset(&s->db, 0, sizeof s->db);
         GX2Surface &f = s->db.surface;
@@ -1256,7 +1306,13 @@ Surface *get_surface(u32 addr, u32 w, u32 h, u32 fmt, bool depth, const Surface 
         s->cb.viewNumSlices = 1;
         GX2CalcSurfaceSizeAndAlignment(&f);
         GX2InitColorBufferRegs(&s->cb);
-        f.image = alloc_surface_mem(f.imageSize, f.alignment, s->mem1, screen);
+        if (optional_copy) {
+            // An optional GPU copy must not force a fatal image allocation or
+            // evict unrelated resources just to enable the fast path.
+            f.image = memalign(f.alignment, f.imageSize);
+            if (!f.image) return nullptr;
+            for_gpu_writes(junk(f.image, f.imageSize, 1), f.imageSize);
+        } else f.image = alloc_surface_mem(f.imageSize, f.alignment, s->mem1, screen);
         memset(&s->tex, 0, sizeof s->tex);
         s->tex.surface = f;
         s->tex.viewNumMips = 1;
@@ -1358,29 +1414,98 @@ volatile bool vtx_drop_all;
 struct VtxEntry {
     u32 addr = 0, bytes = 0;  // the source, in guest memory
     void *buf = nullptr;
-    u32 size = 0;
+    u32 size = 0, allocation = 0;
+    u32 stride = 0, count = 0, kind = 0, span = 0;
+    bool direct = false, needs_check = false;
     u64 hash = 0;
+    const u8 *shadow = nullptr; // CPU-only exact source snapshot, behind the GPU buffer
     u32 used = 0, checked = 0;  // flips, command lists
 };
 std::unordered_map<u64, VtxEntry> vtx_cache;
-std::vector<std::pair<void *, u32>> vtx_retired;  // buffers the GPU may still read, and the flip from which they can go
+struct VtxRetired { void *ptr; u32 flip, allocation; };
+std::vector<VtxRetired> vtx_retired;  // same four-flip retirement rule as before
+// Size-class reuse, bounded by actual allocated bytes. Only retired buffers
+// enter this pool, never a live cache entry or a buffer still queued to GX2.
+constexpr u32 VERTEX_POOL_CLASSES = 8, VERTEX_POOL_SLOTS = 64, VERTEX_POOL_LIMIT = 1u << 20;
+void *vertex_pool_buffers[VERTEX_POOL_CLASSES][VERTEX_POOL_SLOTS]{};
+u32 vertex_pool_count[VERTEX_POOL_CLASSES]{}, vertex_pool_bytes;
+static u32 vertex_pool_class(u32 n) {
+    u32 i = 0;
+    while (i < VERTEX_POOL_CLASSES && n > (256u << i)) ++i;
+    return i;
+}
+static void vertex_pool_drain();
+static void *vertex_pool_alloc(u32 n, u32 &allocation) {
+    allocation = n;
+    const u32 i = vertex_pool_class(n);
+    if (!reuse_renderer_allocations || bypass_vertex_pool || i == VERTEX_POOL_CLASSES) return memalign(64, n);
+    allocation = 256u << i;
+    if (vertex_pool_count[i]) {
+        --vertex_pool_count[i];
+        vertex_pool_bytes -= allocation;
+        ++vertex_pool_reuses;
+        return vertex_pool_buffers[i][vertex_pool_count[i]];
+    }
+    void *p = memalign(64, allocation);
+    if (p) ++vertex_pool_new;
+    else {
+        vertex_pool_drain();  // unused size classes must not block a live allocation
+        allocation = n;
+        p = memalign(64, n);
+    }
+    return p;
+}
+static void vertex_pool_recycle(void *p, u32 n) {
+    const u32 i = vertex_pool_class(n);
+    if (reuse_renderer_allocations && !bypass_vertex_pool && i < VERTEX_POOL_CLASSES && n == (256u << i) &&
+        vertex_pool_count[i] < VERTEX_POOL_SLOTS && n <= VERTEX_POOL_LIMIT - vertex_pool_bytes) {
+        vertex_pool_buffers[i][vertex_pool_count[i]++] = p;
+        vertex_pool_bytes += n;
+    } else free(p);
+}
+static void vertex_pool_drain() {
+    for (u32 i = 0; i < VERTEX_POOL_CLASSES; ++i)
+        while (vertex_pool_count[i]) free(vertex_pool_buffers[i][--vertex_pool_count[i]]);
+    vertex_pool_bytes = 0;
+}
 u64 vtx_cache_size, st_vtx_hits, st_vtx_misses;
 u32 vtx_list;
 constexpr u64 kVtxCacheMax = 48u << 20;
+constexpr u32 kVertexShadowBudget = 2u << 20, kVertexShadowMax = 64u << 10;
+u32 vertex_shadow_bytes;
+u64 vertex_shadow_checks, vertex_hash_checks, vertex_same_list, vertex_shadow_ticks, vertex_hash_ticks;
 
 void vtx_retire(VtxEntry &e) {
-    if (e.buf) vtx_retired.push_back({e.buf, (u32)st_flips + 4});
-    vtx_cache_size -= e.size;
+    if (e.buf) vtx_retired.push_back({e.buf, (u32)st_flips + 4, e.allocation});
+    vtx_cache_size -= reuse_renderer_allocations ? e.allocation : (u64)e.size + (e.shadow ? e.bytes : 0);
+    if (e.shadow) {
+        vertex_shadow_bytes -= e.bytes;
+        e.shadow = nullptr;
+    }
     e.buf = nullptr;
-    e.size = 0;
+    e.size = e.allocation = 0;
 }
 
 void vtx_invalidate(u32 paddr, u32 size) {
-    for (auto it = vtx_cache.begin(); it != vtx_cache.end();)
-        if (it->second.addr < paddr + size && paddr < it->second.addr + it->second.bytes) {
-            vtx_retire(it->second);
+    const bool drop_all = paddr == 0 && size == ~0u;
+    for (auto it = vtx_cache.begin(); it != vtx_cache.end();) {
+        auto &e = it->second;
+        if (!drop_all && (!size || (u64)e.addr >= (u64)paddr + size || (u64)paddr >= (u64)e.addr + e.bytes)) {
+            ++it;
+            continue;
+        }
+        // A cache flush may cover unchanged mesh data. Keep only immutable,
+        // byte-identical copies and compare every byte on their next use.
+        // Explicit global invalidation still drops everything, including on reset.
+        if (validate_raw_vertex_copy && !drop_all && e.direct && e.buf) {
+            e.needs_check = true;
+            if (profile_vertex_details) ++vertex_marked;
+            ++it;
+        } else {
+            vtx_retire(e);
             it = vtx_cache.erase(it);
-        } else ++it;
+        }
+    }
 }
 
 // once a flip: free what the GPU is done with, and when the cache is full, what the last frames didn't use
@@ -1391,8 +1516,8 @@ void vtx_cache_flip() {
         vtx_invalidate(0, ~0u);
     }
     for (size_t i = 0; i < vtx_retired.size();)
-        if ((s32)(now - vtx_retired[i].second) >= 0) {
-            free(vtx_retired[i].first);
+        if ((s32)(now - vtx_retired[i].flip) >= 0) {
+            vertex_pool_recycle(vtx_retired[i].ptr, vtx_retired[i].allocation);
             vtx_retired[i] = vtx_retired.back();
             vtx_retired.pop_back();
         } else i++;
@@ -1410,20 +1535,72 @@ void vtx_cache_flip() {
 // if more than the last vertex's 16 (a whole vertex array's copy)
 template <typename Fill>
 const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 kind, u32 size, Fill fill, u32 span = 0, bool allow_stream = true) {
-    const auto stream = [&] {
+    // Kind 0x80 is copy_vertex_array: with a word-aligned stride it uses
+    // memcpy of exactly span bytes. No conversion, GPU writes or extra shadow.
+    const bool direct = validate_raw_vertex_copy && kind == 0x80 && span && size == span && !(src_stride & 3);
+    // Classify by actual layout, not by whether exact-copy validation is enabled.
+    const u32 bucket = kind == 0x80 ? (!(src_stride & 3) ? 0u : 1u) :
+        (kind == 0x90 || kind == 0x91 ? 7u : kind >= 0xa0 && kind <= 0xab ? 6u : 2u + (kind & 3));
+    const auto stream = [&](u32 reason) {
+        const OSTime alloc_start = profile_vertex_details ? prof_now() : 0;
         void *w = ring_alloc(size + 64, 64);
+        const OSTime fill_start = alloc_start ? OSGetSystemTime() : 0;
         fill(w, src);
+        const OSTime flush_start = fill_start ? OSGetSystemTime() : 0;
         DCFlushRange(w, size);
+        if (alloc_start && validate_raw_vertex_copy) {
+            vertex_alloc_ticks += fill_start - alloc_start;
+            vertex_fill_ticks += flush_start - fill_start;
+            vertex_flush_ticks += OSGetSystemTime() - flush_start;
+        }
+        if (profile_vertex_details && validate_raw_vertex_copy) ++vertex_streamed;
+        // Allocation failures remain visible even without detailed profiling.
+        if (reason == 2) ++vertex_stream_reason[2];
+        if (profile_vertex_details) {
+            ++vertex_stream_count[bucket];
+            vertex_stream_bytes[bucket] += size;
+            if (reason != 2) ++vertex_stream_reason[reason];
+            if (fill_start) vertex_stream_ticks[bucket] += flush_start - fill_start;
+        }
         return w;
     };
-    if (!use_vtx_cache) return stream();
-    const u32 bytes = std::max((count - 1) * src_stride + 16, span);  // the last vertex's attribute reads no more than 16 bytes
+    if (!use_vtx_cache) return stream(0);
+    const u32 bytes = direct ? span : std::max((count - 1) * src_stride + 16, span);
     const u64 key = ((u64)addr << 32) ^ ((u64)src_stride << 20) ^ ((u64)kind << 12) ^ ((u64)count * 0x9E3779B97F4A7C15ull);
     const u32 now = (u32)st_flips;
     auto [it, inserted] = vtx_cache.try_emplace(key);
     VtxEntry &e = it->second;
-    const bool same_source = e.addr == addr && e.bytes == bytes;
-    if (e.buf && same_source && e.size == size && (e.checked == vtx_list || hash_bytes(src, bytes) == e.hash)) {
+    const bool same_source = e.addr == addr && e.bytes == bytes &&
+        (!validate_raw_vertex_copy || (e.stride == src_stride && e.count == count && e.kind == kind && e.span == span && e.direct == direct));
+    bool valid = false;
+    if (e.buf && same_source && e.size == size) {
+        if (e.checked == vtx_list && !e.needs_check) {
+            valid = true;
+            if (profile_vertex_details) ++vertex_same_list;
+        } else {
+            const OSTime start = profile_vertex_details ? prof_now() : 0;
+            if (direct) {
+                valid = memcmp(e.buf, src, bytes) == 0;
+                if (profile_vertex_details) {
+                    ++vertex_exact_checks;
+                    vertex_exact_hits += valid;
+                    if (valid && e.needs_check) ++vertex_dirty_hits;
+                    vertex_exact_bytes += bytes;
+                    if (start) vertex_exact_ticks += OSGetSystemTime() - start;
+                }
+            } else if (e.shadow) {
+                valid = memcmp(e.shadow, src, bytes) == 0;
+                if (profile_vertex_details) ++vertex_shadow_checks;
+                if (start) vertex_shadow_ticks += OSGetSystemTime() - start;
+            } else {
+                valid = hash_bytes(src, bytes) == e.hash;
+                if (profile_vertex_details) ++vertex_hash_checks;
+                if (start) vertex_hash_ticks += OSGetSystemTime() - start;
+            }
+        }
+    }
+    if (valid) {
+        e.needs_check = false;
         e.checked = vtx_list;
         e.used = now;
         if (cpu_timing_enabled()) st_vtx_hits++;
@@ -1435,19 +1612,44 @@ const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 k
     vtx_retire(e);
     e.addr = addr;
     e.bytes = bytes;
+    e.stride = src_stride; e.count = count; e.kind = kind; e.span = span; e.direct = direct;
+    e.needs_check = false;
     e.used = now;
     // Bound the ring use per draw, and keep outline attributes on the heap while their generated indices are in the ring.
-    if (first_use && allow_stream && size <= RING_SIZE / 3 / 16) return stream();
-    void *buf = memalign(64, size + 64);
-    if (!buf) return stream();
+    if (first_use && allow_stream && size <= RING_SIZE / 3 / 16) return stream(1);
+    // Preserve the original GPU buffer and its padding. The bounded shadow
+    // avoids a serial hash on a hit, without relaxing the per-list byte check.
+    bool shadow = !direct && bytes >= 128 && bytes <= kVertexShadowMax &&
+        bytes <= kVertexShadowBudget - vertex_shadow_bytes && (u64)size + 64 + bytes <= 0xffffffffu;
+    u32 allocation = 0;
+    const OSTime alloc_start = profile_vertex_details && validate_raw_vertex_copy ? prof_now() : 0;
+    void *buf = vertex_pool_alloc(size + 64 + (shadow ? bytes : 0), allocation);
+    if (!buf && shadow) { shadow = false; buf = vertex_pool_alloc(size + 64, allocation); }
+    const OSTime fill_start = alloc_start ? OSGetSystemTime() : 0;
+    if (alloc_start) vertex_alloc_ticks += fill_start - alloc_start;
+    if (!buf) return stream(2);
     fill(buf, src);
+    const OSTime flush_start = fill_start ? OSGetSystemTime() : 0;
     // A retired mesh's heap address can still be in the GPU attribute cache.
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, buf, size);
+    const OSTime hash_start = flush_start ? OSGetSystemTime() : 0;
+    if (fill_start) {
+        vertex_fill_ticks += flush_start - fill_start;
+        vertex_flush_ticks += hash_start - flush_start;
+    }
     e.buf = buf;
     e.size = size;
-    e.hash = hash_bytes(src, bytes);
+    e.allocation = allocation;
+    if (shadow) {
+        u8 *copy = (u8 *)buf + size + 64;
+        memcpy(copy, src, bytes);
+        e.shadow = copy;
+        vertex_shadow_bytes += bytes;
+    } else if (!direct) e.hash = hash_bytes(src, bytes);
+    else if (profile_vertex_details) ++vertex_exact_new;
+    if (hash_start) vertex_build_hash_ticks += OSGetSystemTime() - hash_start;
     e.checked = vtx_list;
-    vtx_cache_size += size;
+    vtx_cache_size += reuse_renderer_allocations ? e.allocation : (u64)size + (shadow ? bytes : 0);
     return buf;
 }
 
@@ -1527,6 +1729,25 @@ Surface *find_surface(u32 addr, bool depth, Match match) {
 }
 Surface *find_surface(u32 addr, bool depth) {
     return find_surface(addr, depth, [](const Surface &) { return true; });
+}
+
+// GPU transfers create native-resolution, fully covered tiled copies. The existing
+// copy/chain fields also survive checkpoint serialization; no new state format.
+static bool is_native_gpu_copy(const Surface &s) {
+    return !s.depth && !s.linear && s.copy && s.gpu_chain && s.fmt == 0 &&
+           s.base_sx == 1.0f && s.base_sy == 1.0f;
+}
+static bool surface_wholly_owned(const Surface &s) {
+    const auto spans = surface_readback::owned(s, surfaces);
+    return !s.guest_newer && spans.size() == 1 && spans[0].lo == s.addr &&
+           spans[0].hi == (u64)s.addr + s.bytes();
+}
+static bool newer_gpu_copy_overlap(const Surface &s, u32 addr, u32 bytes) {
+    for (const auto &other : surfaces)
+        if (is_native_gpu_copy(*other) && other->drawn > s.drawn &&
+            surface_readback::overlaps(surface_readback::bounds(addr, bytes),
+                                       surface_readback::bounds(other->addr, other->bytes()))) return true;
+    return false;
 }
 
 void flush_surface(Surface &s) {
@@ -1612,7 +1833,39 @@ std::vector<std::unique_ptr<Tex>> textures;
 std::unordered_map<u64, Tex *> tex_index;
 inline u64 tex_key(u32 addr, u32 w, u32 h, u32 fmt, u32 levels) { return (u64)addr << 32 | w << 20 | h << 8 | fmt << 4 | levels; }
 u64 tex_memory;
+// One bounded RGBA8 mip-chain cache. Separate from the ordinary guest-byte
+// cache: building it never claims that deferred guest bytes were written back.
+struct SplitMipCache {
+    GX2Texture tex{};
+    u32 addr = 0, checked_list = 0;
+    bool valid = false, ready = false, prefix_checked = false;
+    u64 version[4]{};
+    const void *image[4]{};
+    u32 sw[4]{}, sh[4]{};
+    u8 prefix[256 * 96 * 4]{};
+};
+SplitMipCache split_mip_cache;
+u32 split_mip_builds, split_mip_hits, split_mip_rejects;
+static void release_split_mip() {
+    free(split_mip_cache.tex.surface.image);
+    split_mip_cache.tex.surface.image = nullptr;
+    split_mip_cache.tex.surface.mipmaps = nullptr;
+    split_mip_cache.valid = split_mip_cache.ready = split_mip_cache.prefix_checked = false;
+}
+static void invalidate_split_mip_prefix(u32 addr, u32 bytes) {
+    if (split_mip_cache.valid && (u64)addr + bytes > split_mip_cache.addr &&
+        (u64)split_mip_cache.addr + sizeof split_mip_cache.prefix > addr)
+        split_mip_cache.prefix_checked = false;
+    // Restore/checkpoint or broad VRAM invalidation can replace identities.
+    if (bytes >= mem::VRAM_SIZE && (u64)addr + bytes > split_mip_cache.addr &&
+        (u64)split_mip_cache.addr + 696320 > addr) split_mip_cache.valid = false;
+}
 constexpr u64 TEX_MEMORY_LIMIT = 128ull << 20;
+// Start from the normal limit; initialization selects the tested 96 MiB
+// starting budget unless overridden. Allocation pressure can lower either.
+u64 texture_memory_budget = TEX_MEMORY_LIMIT;
+u32 memory_recovery_calls, memory_texture_retries, memory_budget_drops;
+u64 memory_texture_freed, memory_vertex_freed;
 // A game may write a texture with the CPU and never flush it, as a 3DS's small cache puts the bytes in memory within a frame anyway: Animal
 // Crossing's design canvas, Brain Age's handwriting. So small textures are hashed in turn, up to TURN_BYTES a flip (one up to TURN_LARGEST
 // when it's the flip's first), each at most every TURN_FLIPS; one found changed with no notice is hashed at its first use every flip, until
@@ -1685,6 +1938,27 @@ u32 heap_flushes;  // Most games flush what they changed. Some flush everything,
 // for the frame rate report: what keeps being uploaded, and how often the GPU's work comes back to guest memory
 struct { u32 addr, w, h, fmt, levels; bool dirty; } last_reupload;
 u32 st_readbacks, st_gpu_copies;
+u32 gpu_copy_rect_copies, gpu_copy_mip_copies, gpu_copy_prefix_copies, gpu_copy_materialized;
+u32 copy_retirement_replaced, copy_retirement_preserved, copy_retirement_blocked;
+// Bounded native-size padded tile-row copy; a diagnostic override permits A/B tests.
+bool gapped_copy_enabled = true;
+u32 gapped_copy_count, gapped_copy_seeds;
+// Recover from dormant copy aliases and reject stale transfer sources.
+bool track_copy_lifecycle = true;
+u32 surface_lifecycle_retired, surface_lifecycle_alias_blocked, surface_lifecycle_stale_transfers, surface_lifecycle_metadata_blocked;
+// Independently selectable: keep the correctness probe out of ordinary play.
+bool partial_tile_readback = true, force_cpu_offscreen = false;
+u32 partial_tile_reads, cpu_offscreen_fallbacks, native_readback_staging_hits;
+u64 partial_readback_tiles_converted, partial_readback_tiles_skipped;
+// Default on; diagnostic overrides isolate the GPU sampling and split mip paths.
+constexpr bool gpu_copy_rect_enabled = true;
+bool gpu_copy_mip_enabled = true, split_mip_enabled = true, native_readback_enabled = true;
+// Readback phases are inclusive wall-clock timings on the graphics thread.
+u64 rb_ticks[4]{}, rb_bytes{};
+u32 rb_completed{};
+inline void rb_add(unsigned phase, OSTime start) {
+    if (start) rb_ticks[phase] += (u64)(OSGetSystemTime() - start);
+}
 u64 st_attr_verts, st_attr_bytes, st_attr_streams;  // what draws copied of their vertex data: vertices, bytes read, attribute streams
 
 inline u32 pack_rgba(u32 r, u32 g, u32 b, u32 a) { return r << 24 | g << 16 | b << 8 | a; }
@@ -1870,28 +2144,45 @@ static u64 trim_idle_textures(u32 wanted, bool exhaust) {
 void relieve_memory(u32 wanted) {
     const u32 now = (u32)st_flips;
     draw_done();
+    vertex_pool_drain();
     for (auto it = vtx_cache.begin(); it != vtx_cache.end();)
         if (it->second.used != now) {
-            vtx_retire(it->second);
+            // draw_done above completed queued reads. Do not push into the
+            // retirement vector here: growing that vector can itself OOM.
+            const VtxEntry &e = it->second;
+            const u64 accounted = reuse_renderer_allocations ? e.allocation : (u64)e.size + (e.shadow ? e.bytes : 0);
+            free(e.buf);
+            vtx_cache_size -= accounted;
+            if (e.shadow) vertex_shadow_bytes -= e.bytes;
+            memory_vertex_freed += accounted;
             it = vtx_cache.erase(it);
         } else ++it;
     for (size_t i = 0; i < vtx_retired.size();)
-        if (vtx_retired[i].second != now + 4) {  // let go before this frame, so no draw of this one reads it
-            free(vtx_retired[i].first);
+        if (vtx_retired[i].flip != now + 4) {  // let go before this frame, so no draw of this one reads it
+            free(vtx_retired[i].ptr);
             vtx_retired[i] = vtx_retired.back();
             vtx_retired.pop_back();
         } else i++;
+    ++memory_recovery_calls;
     const u64 tex_before = tex_memory;
-    trim_idle_textures(wanted, false);
+    memory_texture_freed += trim_idle_textures(wanted, false);
+    const u64 next = std::max<u64>(64ull << 20, tex_memory + (16ull << 20));
+    if (next < texture_memory_budget) {
+        texture_memory_budget = next;
+        ++memory_budget_drops;
+        LOG("[renderer-memory] pressure budget now %u KB\n", (u32)(next >> 10));
+    }
     LOG("[gx2] memory full (%u bytes wanted): textures %u KB -> %u KB, the vertex cache now %u KB\n", wanted, (u32)(tex_before >> 10), (u32)(tex_memory >> 10),
         (u32)(vtx_cache_size >> 10));
 }
 
 void evict_textures(u64 keep = TEX_MEMORY_LIMIT) {
+    bool waited = false;
     while (tex_memory > keep && !textures.empty()) {
         auto it = std::min_element(textures.begin(), textures.end(), [](const auto &a, const auto &b) { return a->last_use < b->last_use; });
         if ((*it)->last_use + 2 >= use_counter) break;  // the GPU may still be reading it
-        draw_done();
+        // No GPU commands are submitted during this eviction loop.
+        if (!waited) { draw_done(); waited = true; }
         tex_memory -= (*it)->spare ? 2ull * (*it)->mem : (*it)->mem;
         mem::host_free((*it)->t.surface.image);
         mem::host_free((*it)->spare);
@@ -1911,6 +2202,8 @@ bool replace_image(Tex &e) {
         return false;
     }
     if (!e.spare) {
+        if (texture_memory_budget < TEX_MEMORY_LIMIT && tex_memory + e.mem > texture_memory_budget)
+            evict_textures(texture_memory_budget > e.mem ? texture_memory_budget - e.mem : 0);
         e.spare = mem::host_alloc(f.alignment, e.mem);
         if (!e.spare) {
             draw_done();
@@ -1983,8 +2276,16 @@ void upload_texture(Tex &e, const u32 *rows = nullptr) {
 
 // from: where to say which surface the texture is, when it's one
 GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **from = nullptr) {
+    if (split_mip_cache.ready && split_mip_cache.addr == addr && w == 256 && h == 512 && fmt == 0 && levels == 4) {
+        if (from) *from = nullptr;
+        return &split_mip_cache.tex;
+    }
     // render to texture: sample the surface itself. Not if it's another format: that memory has since been given to an ordinary texture.
-    const auto read_as_this = [&](const Surface &s) { return s.w == w && (s.h == h || s.tex_h == h) && s.fmt == fmt && !s.guest_newer; };
+    const auto read_as_this = [&](const Surface &s) {
+        return s.w == w && (s.h == h || s.tex_h == h) && s.fmt == fmt && !s.guest_newer &&
+            (!is_native_gpu_copy(s) || (levels == 1 && s.h == h && surface_wholly_owned(s))) &&
+            !newer_gpu_copy_overlap(s, addr, s.bytes());
+    };
     if (Surface *s = find_surface(addr, false, read_as_this)) {
         if (from) *from = s;
         flush_surface(*s);
@@ -2084,6 +2385,7 @@ GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **f
     u32 total = 0;
     for (u32 l = 0; l < levels; l++) total += texture_level_bytes(std::max(w >> l, 8u), std::max(h >> l, 8u), fmt);
     if (!pptr(addr + total - 1)) return nullptr;
+    wiiu::note("creating texture %08x %ux%u fmt %u", addr, w, h, fmt);
     auto p = std::make_unique<Tex>();
     Tex &e = *p;
     e.addr = addr;
@@ -2114,14 +2416,25 @@ GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **f
     GX2CalcSurfaceSizeAndAlignment(&f);
     GX2InitTextureRegs(&e.t);
     e.mem = f.imageSize + f.mipmapSize;
+    if (texture_memory_budget < TEX_MEMORY_LIMIT && tex_memory + e.mem > texture_memory_budget)
+        evict_textures(texture_memory_budget > e.mem ? texture_memory_budget - e.mem : 0);
+    wiiu::note("allocating texture %08x %u bytes align %u", addr, e.mem, f.alignment);
     f.image = mem::host_alloc(f.alignment, e.mem);
     if (!f.image) {  // the cache's limit is a budget, not what's left: half of what no queued draw reads goes, and it's asked again
+        ++memory_texture_retries;
+        LOG("[renderer-memory] texture allocation failed: %08x %u bytes align %u\n", addr, e.mem, f.alignment);
         evict_textures(tex_memory / 2);
         f.image = mem::host_alloc(f.alignment, e.mem);
     }
     if (!f.image) {  // still none: the vertex cache and the textures no draw of this frame reads go too (relieve_memory)
         relieve_memory(e.mem);
         f.image = mem::host_alloc(f.alignment, e.mem);
+    }
+    if (!f.image) {
+        const u64 freed = trim_idle_textures(e.mem, true);  // relieve_memory already drained queued draws
+        memory_texture_freed += freed;
+        if (freed) f.image = mem::host_alloc(f.alignment, e.mem);
+        LOG("[renderer-memory] texture final retry: freed %u KB, %s\n", (u32)(freed >> 10), f.image ? "recovered" : "failed");
     }
     if (!f.image) FATAL("out of memory for a %u byte texture\n", e.mem);
     junk(f.image, e.mem, 2);
@@ -2156,7 +2469,7 @@ GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **f
     upload_texture(e);
     tex_index[tkey] = p.get();
     textures.push_back(std::move(p));
-    if (tex_memory > TEX_MEMORY_LIMIT) evict_textures();
+    if (tex_memory > texture_memory_budget) evict_textures(texture_memory_budget);
     return &textures.back()->t;
 }
 
@@ -2332,11 +2645,61 @@ void *gx2_fog_lut() {
     return cur;
 }
 
-static void upload_target(Surface &s);
+static void upload_target(Surface &s, bool quiet = false);
 
 namespace {
 
 // ---------------------------------------------------------------- render state
+// A native, small additive render target can share its guest bytes with
+// downscaled textures. The old first-use-only upload discards later guest
+// writes when binding it again. Do not enable this experiment for screens,
+// depth, linear layouts, or draws that replace all destination color.
+static void prepare_target_reload(const DrawState &ds) {
+    pending_target_reload = nullptr;
+    if (!reload_small_targets || !ds.color_write || !ds.blend || (!ds.df_rgb && !ds.df_a)) return;
+    const auto &rt = ds.rt;
+    if (rt.color_fmt != 0 || !rt.w || !rt.h || rt.w > 256 || rt.h > 256 ||
+        ((rt.w | rt.h) & 7) || rt.color_addr < mem::VRAM_PADDR ||
+        (u64)rt.color_addr + (u64)rt.w * rt.h * 4 > (u64)mem::VRAM_PADDR + mem::VRAM_SIZE ||
+        !pptr(rt.color_addr) || !pptr(rt.color_addr + rt.w * rt.h * 4 - 1)) return;
+    Surface *c = get_surface(rt.color_addr, rt.w, rt.h, rt.color_fmt, false, nullptr, &ds);
+    if (c->linear || c->sx != 1.0f || c->sy != 1.0f || c->tex_h != c->h) return;
+    const auto range = surface_readback::bounds(c->addr, c->bytes());
+    bool stale = c->guest_newer;
+    for (const auto &other : surfaces)
+        if (!other->depth && other.get() != c && other->drawn > c->drawn &&
+            surface_readback::overlaps(range, surface_readback::bounds(other->addr, other->bytes()))) stale = true;
+    if (!stale) return;
+    // Publish the still-authoritative portions of GPU aliases; never read
+    // back a stale view over the newer guest writes. This must happen before
+    // decode_textures_first so affected cached textures are prepared again.
+    const auto pending = [&]() {
+        for (const auto &other : surfaces) {
+            if (other->depth || !other->gpu_newer ||
+                !surface_readback::overlaps(range, surface_readback::bounds(other->addr, other->bytes()))) continue;
+            for (const auto &span : surface_readback::owned(*other, surfaces))
+                if (surface_readback::overlaps(range, span)) return true;
+        }
+        return false;
+    };
+    if (pending()) {
+        metal_guest_read_reason(c->addr, c->bytes(), ReadbackReason::reload);
+        if (pending()) {
+            if (++target_reload_failed <= 8) LOG("[target-reload] could not materialize target %08x\n", c->addr);
+            return;
+        }
+        mark_textures(c->addr, c->bytes(), true);
+        ++target_reload_materialized;
+    }
+    // Do not publish a new draw version until the actual draw. All of the
+    // target's guest bytes are current now, including the old blend input.
+    c->gpu_newer = false;
+    c->guest_newer = true;
+    c->first_use = true;
+    pending_target_reload = c;
+    if (++target_reload_prepared <= 8) LOG("[target-reload] restoring target %08x %ux%u from current guest bytes\n", c->addr, c->w, c->h);
+}
+
 // ds: the draw they're bound for, when it's the one that may make them
 void bind_targets(const RTConfig &rt, const DrawState *ds = nullptr) {
     Surface *c = get_surface(rt.color_addr, rt.w, rt.h, rt.color_fmt, false, nullptr, ds);
@@ -2359,9 +2722,16 @@ void bind_targets(const RTConfig &rt, const DrawState *ds = nullptr) {
             i++;
         }
     }
+    const bool seed_reloaded_target = pending_target_reload == c;
+    if (seed_reloaded_target) pending_target_reload = nullptr;
     if (c->first_use) {
         c->first_use = false;
-        if (c->guest_newer) upload_target(*c);
+        if (c->guest_newer) {
+            upload_target(*c, seed_reloaded_target);
+            if (seed_reloaded_target) {
+                ++target_reload_uploaded;
+            }
+        }
     }
     c->copy = false;         // drawn into: a target like any other
     c->guest_newer = false;  // shortcut: a target the game writes into after its first use keeps what the GPU drew, as in Cemu; upload it too once a game shows it must
@@ -2860,14 +3230,47 @@ GX2AttribFormat attr_format(u32 fmt, u32 elems) {
 
 // A texture the GPU decodes takes a draw of its own, with its own target and state: these have to go before anything of the draw that uses them is
 // set. set_fragment's look at the same textures then finds them current.
-void decode_textures_first(const DrawState &ds) {
+// An exact one-level texture can sample a deferred copy directly. If the
+// guest treats it as a different layout (including a contiguous mip chain),
+// publish the owned bytes before any draw state is bound. Never read back in
+// get_texture/set_fragment: that would destroy the active target and shaders.
+static void prepare_gpu_copy_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels) {
+    if (addr < mem::VRAM_PADDR || (u64)addr >= (u64)mem::VRAM_PADDR + mem::VRAM_SIZE ||
+        !w || !h || !levels || levels > 16 || fmt > 13 || w > 1024 || h > 1024) return;
+    u32 bytes = 0;
+    for (u32 l = 0; l < levels; ++l)
+        bytes += texture_level_bytes(std::max(w >> l, 8u), std::max(h >> l, 8u), fmt);
+    if (!bytes || !pptr(addr) || !pptr(addr + bytes - 1)) return;
+    const auto range = surface_readback::bounds(addr, bytes);
+    bool pending = false;
+    for (const auto &s : surfaces) {
+        if (!is_native_gpu_copy(*s) || !s->gpu_newer ||
+            !surface_readback::overlaps(range, surface_readback::bounds(s->addr, s->bytes()))) continue;
+        pending = true;
+        if (levels == 1 && fmt == 0 && s->addr == addr && s->w == w && s->h == h &&
+            surface_wholly_owned(*s) && !newer_gpu_copy_overlap(*s, addr, bytes)) return;
+    }
+    if (pending) {
+        metal_guest_read_reason(addr, bytes, ReadbackReason::texture);
+        mark_textures(addr, bytes, true);
+        ++gpu_copy_materialized;
+    }
+}
+
+void decode_textures_first(const DrawState &ds, bool native_draw = false) {
+    split_mip_cache.ready = false;
     if (!ds.need_shade) return;
     for (u32 k = 0; k < 3; k++) {
         const TexUnitState &t = ds.tex[k];
-        if (!ds.need_tex[k] || t.null_tex || !gpu_decoded(t.w, t.h, t.fmt, t.levels)) continue;
-        get_texture(t.face_addr[0], t.w, t.h, t.fmt, t.levels);
-        if (k == 0 && (t.type == 1 || t.type == 4))
-            for (u32 f = 1; f < 6; f++) get_texture(t.face_addr[f], t.w, t.h, t.fmt, t.levels);
+        if (!ds.need_tex[k] || t.null_tex) continue;
+        const u32 faces = k == 0 && (t.type == 1 || t.type == 4) ? 6 : 1;
+        for (u32 f = 0; f < faces; ++f) {
+            // CPU batches predecode multiple draws; keep their original path.
+            // Cubemap faces also keep the original path.
+            if (native_draw && faces == 1 && prepare_split_mip(t.face_addr[f], t.w, t.h, t.fmt, t.levels)) continue;
+            prepare_gpu_copy_texture(t.face_addr[f], t.w, t.h, t.fmt, t.levels);
+            if (gpu_decoded(t.w, t.h, t.fmt, t.levels)) get_texture(t.face_addr[f], t.w, t.h, t.fmt, t.levels);
+        }
     }
 }
 
@@ -3185,8 +3588,10 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
         if (!draw_count) return true;
     }
     lap(P_KEY);
-    decode_textures_first(ds);
+    prepare_target_reload(ds);
+    decode_textures_first(ds, true);
     bind_targets(ds.rt, &ds);
+    pending_target_reload = nullptr;
     if (cur_depth && (ds.depth_test || ds.depth_write || ds.stencil)) take_depth_block(ds.rt);
     lap(P_BIND);
     GX2PixelShader *const ps = find_ps(ds);
@@ -3352,7 +3757,10 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
                     st_attr_streams++;
                 }
                 const u8 *copy = (const u8 *)vtx_cached(d.base + x.lo + x.stride * minv, src + x.stride * minv, x.stride, count, 0x80, bytes,
-                                                        [&](void *out, const u8 *from) { copy_vertex_array((u8 *)out, from, x, count); },
+                                                        [&](void *out, const u8 *from) {
+                                                            if (repack_fixed_vertices) copy_vertex_array_fixed((u8 *)out, from, x, count);
+                                                            else copy_vertex_array((u8 *)out, from, x, count);
+                                                        },
                                                         vertex_array_bytes(x, count), !d.outline_color);
                 bound = (s32)buf++;
                 // addressed as if it held vertex 0 too, as the indices count from there
@@ -3379,6 +3787,43 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
         const u32 addr = d.base + at->offset;
         const u8 *p = pptr(addr);
         if (!p) return true;
+        const bool forced_cpu = (gxt_cpu_attr >> at->fmt & 1) != 0;
+        if (profile_vertex_details && at->fmt < 4) {
+            if (forced_cpu) ++vertex_layout_forced[at->fmt];
+            else ++vertex_layout_rejected[at->fmt];
+        }
+        // Existing hardware-tested scaled formats, but with a private aligned
+        // slot for each otherwise un-fetchable integer attribute. Respect CPU
+        // overrides and Cemu's differing fetch behavior. Distinct cache kinds
+        // prevent mixing these compact slots with the old float buffers.
+        if (compact_integer_fetch && !in_cemu && !forced_cpu && at->fmt < 3 && at->elems >= 1 && at->elems <= 4) {
+            const u32 fmt = at->fmt, elems = at->elems, count = maxv - minv + 1;
+            const u32 src_stride = at->stride, stride = fmt == 2 ? 8 : 4;
+            if (cpu_timing_enabled()) {
+                st_attr_verts += count;
+                st_attr_bytes += (u64)count * stride;
+                st_attr_streams++;
+            }
+            if (profile_vertex_details) ++vertex_layout_packed[fmt];
+            const u8 *copy = (const u8 *)vtx_cached(addr + src_stride * minv, p + src_stride * minv,
+                src_stride, count, 0xa0 + fmt * 4 + elems - 1, count * stride,
+                [&](void *out, const u8 *src) { pack_integer_attribute((u8 *)out, src, src_stride, count, fmt, elems); },
+                0, !d.outline_color);
+            GX2SetAttribBuffer(buf, (maxv + 1) * stride, stride, copy - minv * stride);
+            GX2AttribStream s{};
+            s.location = vs.location[r];
+            s.buffer = buf++;
+            s.offset = 0;
+            s.format = attr_format(fmt, 4);
+            s.type = GX2_ATTRIB_INDEX_PER_VERTEX;
+            s.aluDivisor = 0;
+            u32 sel[4] = {GX2_SQ_SEL_0, GX2_SQ_SEL_0, GX2_SQ_SEL_0, GX2_SQ_SEL_1};
+            for (u32 k = 0; k < elems; ++k) sel[k] = GX2_SQ_SEL_X + k;
+            s.mask = GX2_SEL_MASK(sel[0], sel[1], sel[2], sel[3]);
+            s.endianSwap = GX2_ENDIAN_SWAP_NONE;
+            fk.s[fk.count++] = s;
+            continue;
+        }
         if (at->fmt != 3) {
             // Integer attributes (normals, colours, often texture coordinates) become floats here, a few microseconds per draw,
             // rather than depending on how each GPU path fetches little-endian integers. Only floats are read in place.
@@ -3489,6 +3934,7 @@ void gx2_flush_cpu_batch() {
 }
 
 void metal_flush(const RTConfig &rt, const MBatch &mb) {
+    split_mip_cache.ready = false;
     if (mb.segs.empty() || !rt.color_addr || !pptr(rt.color_addr) || (rt.color_fmt & 0x80)) return;
     // Textures first: a decode takes ring memory of its own, megabytes for a large one, and the batch's vertices mustn't already be lying in a
     // segment that the decodes go on to leave behind
@@ -3582,6 +4028,7 @@ void metal_note_gpu_output(u32, u32) {}
 void metal_writeback_all() {}
 
 static void mark_textures(u32 paddr, u32 size, bool definite) {
+    invalidate_split_mip_prefix(paddr, size);
     for (auto &p : textures) {
         Tex &e = *p;
         if (e.addr < paddr + size && paddr < e.addr + e.bytes) {
@@ -3628,6 +4075,7 @@ void gx2_note_gs(u32 entry, const ShaderSetup &s) {
     }
 }
 void metal_guest_written(u32 paddr, u32 size, bool definite) {
+    invalidate_split_mip_prefix(paddr, size);
     st_flushes++;
     vtx_invalidate(paddr, size);
     memory_fills.written(paddr, size);
@@ -3648,18 +4096,199 @@ void metal_guest_written(u32 paddr, u32 size, bool definite) {
 
 // ---------------------------------------------------------------- reading the GPU's work back to guest memory
 namespace {
-bool read_back_pixels(Surface &s, u8 *dst) {
+// Native-size readback is enabled for eligible surfaces on both hardware and Cemu.
+void rb_blit_native(Surface &s, GX2ColorBuffer &small);
+// Readback is synchronous: draw_done() retires both images before another
+// readback can reuse them. Bound the retained memory and keep large/unsupported
+// surfaces on the existing temporary allocation path.
+struct RbScratch {
+    void *ptr = nullptr;
+    u32 capacity = 0, alignment = 0;
+    void release() { free(ptr); ptr = nullptr; capacity = alignment = 0; }
+    void *acquire(u32 size, u32 align, bool gpu_only) {
+        if (!size || !align || size > 2u * 1024 * 1024) return nullptr;
+        if (ptr && capacity >= size && alignment >= align && alignment % align == 0) return ptr;
+        void *next = memalign(align, size);
+        if (!next) return nullptr;
+        release();
+        ptr = next; capacity = size; alignment = align;
+        if (gpu_only) for_gpu_writes(ptr, capacity);
+        return ptr;
+    }
+};
+RbScratch rb_small_scratch, rb_linear_scratch, guest_readback_scratch, paired_tail_scratch;
+void rb_release_scratch() { rb_small_scratch.release(); rb_linear_scratch.release(); guest_readback_scratch.release(); paired_tail_scratch.release(); }
+// Write a 2x2 quad in PICA Morton order, preserving the original le32 conversion.
+inline void rb_rgba8_quad(u32 *out, const u32 *a, const u32 *b) {
+    out[0] = le32(a[0]); out[1] = le32(a[1]);
+    out[2] = le32(b[0]); out[3] = le32(b[1]);
+}
+
+// Native-size RGBA8, complete 8x8 tiles only. Destination writes are consecutive,
+// source rows are visited in small groups, and no per-pixel address calculation is needed.
+void rb_rgba8_tiles(const u32 *src, u32 pitch, u32 w, u32 h, u32 row0, u32 *out) {
+    for (u32 my = 0; my < h; my += 8) {
+        const u32 *rows[8];
+        for (u32 y = 0; y < 8; ++y)
+            rows[y] = src + (size_t)(row0 + h - 1 - my - y) * pitch;
+        for (u32 x = 0; x < w; x += 8) {
+            for (u32 qy = 0; qy < 8; qy += 4) {
+                for (u32 qx = 0; qx < 8; qx += 4) {
+                    const u32 col = x + qx;
+                    const u32 *a = rows[qy] + col, *b = rows[qy + 1] + col;
+                    const u32 *c = rows[qy + 2] + col, *d = rows[qy + 3] + col;
+                    rb_rgba8_quad(out, a, b);
+                    rb_rgba8_quad(out + 4, a + 2, b + 2);
+                    rb_rgba8_quad(out + 8, c, d);
+                    rb_rgba8_quad(out + 12, c + 2, d + 2);
+                    out += 16;
+                }
+            }
+        }
+    }
+}
+
+// Convert only tiles which intersect bytes this surface still owns. Round out
+// to tile boundaries in the private conversion buffer, never in guest memory.
+// The caller still copies the exact owned spans, including unaligned endpoints.
+// Validate every span before writing anything; unusual layouts use the ordinary conversion.
+bool rb_rgba8_owned_tiles(const u32 *src, u32 pitch, u32 w, u32 h, u32 row0,
+                          u32 *out, u32 addr, const surface_readback::Spans &owned) {
+    if (!w || !h || ((w | h) & 7u) || owned.empty()) return false;
+    const u64 bytes = (u64)w * h * 4;
+    u64 prev = addr;
+    for (const auto &span : owned) {
+        if (span.lo < prev || span.hi <= span.lo || span.hi > (u64)addr + bytes) return false;
+        prev = span.hi;
+    }
+    const u32 across = w / 8, total = w / 8 * (h / 8);
+    u32 done = 0, converted = 0;
+    for (const auto &span : owned) {
+        const u32 first = (u32)((span.lo - addr) / 256);
+        const u32 last = (u32)((span.hi - addr + 255) / 256);
+        for (u32 tile = std::max(first, done); tile < last; ++tile) {
+            const u32 x = tile % across * 8, y = tile / across * 8;
+            // A tile's bottom row is h-y-8 in the linear staging image.
+            rb_rgba8_tiles(src + x, pitch, 8, 8, row0 + h - y - 8, out + tile * 64);
+            ++converted;
+        }
+        done = last;
+    }
+    ++partial_tile_reads;
+    partial_readback_tiles_converted += converted;
+    partial_readback_tiles_skipped += total - converted;
+    return true;
+}
+
+// Bounded per-source profiling counters, written/reported on the
+// renderer thread. No extra GPU commands, allocation or ownership changes.
+struct ReadbackProfileStat {
+    u32 addr, w, h, fmt, flags, sw, sh, reason;
+    u64 calls, complete, failures, owned_bytes, staged_bytes;
+    u64 setup, submit, context, wait, invalidate, convert, cleanup, publish;
+};
+constexpr u32 READBACK_PROFILE_KEYS = 24;
+ReadbackProfileStat readback_profile_stats[READBACK_PROFILE_KEYS + 1]{}; // final entry aggregates overflow
+u32 readback_profile_keys;
+u64 readback_allocation_failures;
+u64 readback_requests[7]{}, readback_multiple[7]{}, readback_callbacks[7]{};
+static ReadbackProfileStat *readback_profile_stat(const Surface &s, ReadbackReason reason) {
+    if (!profile_readback_details) return nullptr;
+    const u32 flags = (s.linear ? 1u : 0u) | (s.depth ? 2u : 0u) | (s.mem1 ? 4u : 0u);
+    const u32 r = (u32)reason;
+    for (u32 i = 0; i < readback_profile_keys; ++i) {
+        auto &e = readback_profile_stats[i];
+        if (e.addr == s.addr && e.w == s.w && e.h == s.h && e.fmt == s.fmt &&
+            e.flags == flags && e.sw == s.sw && e.sh == s.sh && e.reason == r) return &e;
+    }
+    if (readback_profile_keys == READBACK_PROFILE_KEYS) return &readback_profile_stats[READBACK_PROFILE_KEYS];
+    auto &e = readback_profile_stats[readback_profile_keys++];
+    e.addr = s.addr; e.w = s.w; e.h = s.h; e.fmt = s.fmt; e.flags = flags;
+    e.sw = s.sw; e.sh = s.sh; e.reason = r;
+    return &e;
+}
+static OSTime readback_profile_now(const ReadbackProfileStat *e) { return e ? OSGetSystemTime() : 0; }
+static void readback_profile_lap(u64 &ticks, OSTime &since) {
+    if (!since) return;
+    const OSTime now = OSGetSystemTime();
+    ticks += (u64)(now - since);
+    since = now;
+}
+static void readback_request(ReadbackReason reason, u32 callbacks) {
+    if (!profile_readback_details) return;
+    const u32 r = (u32)reason;
+    ++readback_requests[r];
+    readback_callbacks[r] += callbacks;
+    if (callbacks > 1) ++readback_multiple[r];
+}
+static void report_readback_profile() {
+    if (!profile_readback_details) return;
+    static const char *const names[] = {"guest", "texture", "reload", "retire", "transfer", "list", "cpu-read"};
+    for (u32 i = 0; i < 7; ++i) {
+        if (readback_requests[i]) LOG("[readback-requests] %s requests %llu callbacks %llu multiple %llu\n", names[i],
+            (unsigned long long)readback_requests[i], (unsigned long long)readback_callbacks[i], (unsigned long long)readback_multiple[i]);
+        readback_requests[i] = readback_callbacks[i] = readback_multiple[i] = 0;
+    }
+    for (u32 i = 0; i <= READBACK_PROFILE_KEYS; ++i) {
+        const auto &e = readback_profile_stats[i];
+        if (!e.calls) continue;
+        auto us = [](u64 t) { return (unsigned long long)OSTicksToMicroseconds(t); };
+        LOG("[readback-profile] %s %08x %ux%u host %ux%u fmt %u flags %u calls %llu complete %llu fail %llu owned %llu staged %llu | us setup %llu submit %llu context %llu wait %llu invalidate %llu convert %llu cleanup %llu publish %llu\n",
+            i == READBACK_PROFILE_KEYS ? "overflow" : names[e.reason], e.addr, e.w, e.h, e.sw, e.sh, e.fmt, e.flags,
+            (unsigned long long)e.calls, (unsigned long long)e.complete, (unsigned long long)e.failures,
+            (unsigned long long)e.owned_bytes, (unsigned long long)e.staged_bytes,
+            us(e.setup), us(e.submit), us(e.context), us(e.wait), us(e.invalidate), us(e.convert), us(e.cleanup), us(e.publish));
+    }
+    memset(readback_profile_stats, 0, sizeof readback_profile_stats);
+    readback_profile_keys = 0;
+}
+
+bool read_back_pixels(Surface &s, u8 *dst, const surface_readback::Spans *owned = nullptr,
+                      ReadbackReason reason = ReadbackReason::guest, bool direct_tiles = false) {
+    auto *rb_stat = readback_profile_stat(s, reason);
+    OSTime readback_phase = readback_profile_now(rb_stat);
+    if (rb_stat) {
+        ++rb_stat->calls;
+        if (owned) for (const auto &span : *owned) rb_stat->owned_bytes += span.hi - span.lo;
+        else rb_stat->owned_bytes += s.bytes();
+    }
+    OSTime rb_phase = profile_readback_details ? prof_now() : 0;
     st_readbacks++;
     static u32 notes;
     static u32 told;
     if (gxt() || (kMeasure && told++ < 8)) LOG("[gxt] read back %08x %ux%u fmt %u%s, %ux%u at %.2fx%.2f\n", s.addr, s.w, s.h, s.fmt, s.linear ? " linear" : "", s.sw, s.sh, s.sx, s.sy);
     if (notes < 4) wiiu::note("reading back surface %08x, %ux%u", s.addr, s.w, s.h);
     flush_surface(s);
+    GX2ColorBuffer small{};
+    bool small_cached = false, linear_cached = false;
+    bool reduced = native_readback_enabled && dst && !s.depth && s.fmt == 0 &&
+        s.sx == 3.0f && s.sy == 3.0f && s.w && s.h &&
+        s.w <= 1024 && s.h <= 1024 && 3u * s.w <= s.sw &&
+        (u64)s.row0 + 3u * s.h <= s.sh;
+    if (reduced) {
+        GX2Surface &f = small.surface;
+        f.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+        f.width = s.w; f.height = s.h; f.depth = 1; f.mipLevels = 1;
+        f.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
+        f.aa = GX2_AA_MODE1X;
+        f.use = (GX2SurfaceUse)(GX2_SURFACE_USE_COLOR_BUFFER | GX2_SURFACE_USE_TEXTURE);
+        f.tileMode = GX2_TILE_MODE_DEFAULT;
+        small.viewNumSlices = 1;
+        GX2CalcSurfaceSizeAndAlignment(&f);
+        f.image = rb_small_scratch.acquire(f.imageSize, f.alignment, true);
+        small_cached = f.image != nullptr;
+        if (!f.image) {
+            f.image = memalign(f.alignment, f.imageSize);
+            if (f.image) for_gpu_writes(f.image, f.imageSize);
+        }
+        if (f.image) GX2InitColorBufferRegs(&small);
+        else reduced = false;
+    }
     GX2Surface st;
     memset(&st, 0, sizeof st);
     st.dim = GX2_SURFACE_DIM_TEXTURE_2D;
-    st.width = s.sw;
-    st.height = s.sh;
+    st.width = reduced ? s.w : s.sw;
+    st.height = reduced ? s.h : s.sh;
     st.depth = 1;
     st.mipLevels = 1;
     st.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
@@ -3670,71 +4299,307 @@ bool read_back_pixels(Surface &s, u8 *dst) {
     // queue's turn, so the queue is emptied first.
     st.tileMode = in_cemu ? GX2_TILE_MODE_LINEAR_SPECIAL : GX2_TILE_MODE_LINEAR_ALIGNED;
     GX2CalcSurfaceSizeAndAlignment(&st);
-    st.image = memalign(st.alignment, st.imageSize);
-    if (!st.image) return false;  // still newer on the GPU: the next read back tries again
+    // The same synchronous staging lifetime also holds for native-sized
+    // RGBA8 color readbacks. Keep the existing two-MiB bound and fallback.
+    if (reduced || ((partial_tile_readback || reuse_renderer_allocations) && dst && !s.depth && s.fmt == 0 &&
+                    s.sx == 1.0f && s.sy == 1.0f)) {
+        st.image = rb_linear_scratch.acquire(st.imageSize, st.alignment, false);
+        linear_cached = st.image != nullptr;
+        if (linear_cached && !reduced) ++native_readback_staging_hits;
+    }
+    if (!st.image) st.image = memalign(st.alignment, st.imageSize);
+    if (!st.image) {
+        ++readback_allocation_failures;
+        if (!small_cached) free(small.surface.image);
+        if (rb_stat) { ++rb_stat->failures; readback_profile_lap(rb_stat->setup, readback_phase); }
+        return false;  // still newer on the GPU: the next read back tries again
+    }
+    if (small_cached && linear_cached) {
+        static bool reported;
+        if (!reported) {
+            reported = true;
+            LOG("[readback-detail] reusable native staging active (%u + %u bytes)\n", rb_small_scratch.capacity, rb_linear_scratch.capacity);
+        }
+    }
+    // Direct guest destinations cannot use the full-surface fallback.
+    if (direct_tiles && (!partial_tile_readback || !owned || reduced || s.depth || s.linear || s.fmt != 0 ||
+        s.sx != 1.0f || s.sy != 1.0f || !s.w || !s.h || ((s.w | s.h) & 7u) ||
+        ((uintptr_t)dst & 3u) || s.w > st.width || s.w > st.pitch ||
+        (u64)s.row0 + s.h > st.height || (u64)st.pitch * st.height * 4 > st.imageSize ||
+        !paired_readback::complete_tiles(s.addr, s.bytes(), *owned))) {
+        if (!linear_cached) free(st.image);
+        if (!small_cached) free(small.surface.image);
+        if (rb_stat) { ++rb_stat->failures; readback_profile_lap(rb_stat->setup, readback_phase); }
+        return false;
+    }
     DCInvalidateRange(st.image, st.imageSize);
-    if (in_cemu) draw_done();
-    GX2CopySurface(&s.cb.surface, 0, 0, &st, 0, 0);
+    if (rb_stat) { rb_stat->staged_bytes += st.imageSize; readback_profile_lap(rb_stat->setup, readback_phase); }
+    rb_add(0, rb_phase);
+    rb_phase = profile_readback_details ? prof_now() : 0;
+    if (reduced) {
+        rb_blit_native(s, small);
+        static unsigned logged;
+        if (logged++ < 4) LOG("[readback-native] %08x %ux%u -> %ux%u staging\n", s.addr, s.sw, s.sh, s.w, s.h);
+    }
+    if (rb_stat) readback_profile_lap(rb_stat->submit, readback_phase); // includes native blit submission
+    if (in_cemu) {
+        draw_done();
+        if (rb_stat) readback_profile_lap(rb_stat->wait, readback_phase);
+    }
+    GX2CopySurface(reduced ? &small.surface : &s.cb.surface, 0, 0, &st, 0, 0);
+    if (rb_stat) readback_profile_lap(rb_stat->submit, readback_phase);
     restore_context();
+    if (rb_stat) readback_profile_lap(rb_stat->context, readback_phase);
     draw_done();
+    if (rb_stat) readback_profile_lap(rb_stat->wait, readback_phase);
     if (notes < 4) wiiu::note("read back %u done", ++notes);
     DCInvalidateRange(st.image, st.imageSize);
+    if (rb_stat) readback_profile_lap(rb_stat->invalidate, readback_phase);
+    rb_add(1, rb_phase);
+    rb_phase = profile_readback_details ? prof_now() : 0;
     const u32 pf = cbuf_to_pixfmt(s.fmt);
     const u32 bpp = pixel_bytes(pf);
     if (dst) {
-        // Azran's title and save screens read the whole screen back every frame, so the usual format doesn't go through a pixel at a time
-        u16 column[1024];
-        if (pf == 0)
-            for (u32 x = 0; x < s.w; x++) column[x] = (u16)(x * s.sx);
-        for (u32 y = 0; y < s.h; y++) {
-            const u32 row = (u32)(y * s.sy) + s.row0;
-            const u32 *src = (const u32 *)st.image + (u64)row * st.pitch;
-            const u32 my = s.h - 1 - y;  // guest memory rows run top down
-            if (s.linear) {
-                u8 *line = dst + (size_t)my * s.w * bpp;
-                for (u32 x = 0; x < s.w; x++) {
-                    const u32 c = src[(u32)(x * s.sx)];
-                    encode_pixel(pf, rgba(c >> 24, (c >> 16) & 255, (c >> 8) & 255, c & 255), line + x * bpp);
+        const float read_sx = reduced ? 1.0f : s.sx;
+        const float read_sy = reduced ? 1.0f : s.sy;
+        const u32 read_row0 = reduced ? 0u : s.row0;
+        const bool tile_fast = pf == 0 && !s.linear && read_sx == 1.0f && read_sy == 1.0f &&
+            s.w && s.h && !((s.w | s.h) & 7u) && !((uintptr_t)dst & 3u) &&
+            s.w <= st.width && s.w <= st.pitch && (u64)read_row0 + s.h <= st.height;
+        if (tile_fast) {
+            const bool partial = partial_tile_readback && owned && rb_rgba8_owned_tiles((const u32 *)st.image, st.pitch,
+                    s.w, s.h, read_row0, (u32 *)dst, s.addr, *owned);
+            if (!partial && !direct_tiles)
+                rb_rgba8_tiles((const u32 *)st.image, st.pitch, s.w, s.h, read_row0, (u32 *)dst);
+            // The direct path validated these exact arguments before the copy.
+            // If that contract ever changes, leave ownership intact rather than
+            // replacing newer guest pixels with a whole-surface conversion.
+            if (!partial && direct_tiles) {
+                if (!linear_cached) free(st.image);
+                if (!small_cached) free(small.surface.image);
+                if (rb_stat) { ++rb_stat->failures; readback_profile_lap(rb_stat->convert, readback_phase); }
+                return false;
+            }
+            static unsigned tile_logged;
+            if (tile_logged++ == 0) LOG("[readback-tiles] Native RGBA8 tile conversion active (%ux%u)\n", s.w, s.h);
+        } else {
+            if (direct_tiles) {
+                if (!linear_cached) free(st.image);
+                if (!small_cached) free(small.surface.image);
+                if (rb_stat) { ++rb_stat->failures; readback_profile_lap(rb_stat->convert, readback_phase); }
+                return false;
+            }
+            // Azran's title and save screens read the whole screen back every frame, so the usual format doesn't go through a pixel at a time
+            u16 column[1024];
+            if (pf == 0)
+                for (u32 x = 0; x < s.w; x++) column[x] = (u16)(x * read_sx);
+            for (u32 y = 0; y < s.h; y++) {
+                const u32 row = (u32)(y * read_sy) + read_row0;
+                const u32 *src = (const u32 *)st.image + (u64)row * st.pitch;
+                const u32 my = s.h - 1 - y;  // guest memory rows run top down
+                if (s.linear) {
+                    u8 *line = dst + (size_t)my * s.w * bpp;
+                    for (u32 x = 0; x < s.w; x++) {
+                        const u32 c = src[(u32)(x * read_sx)];
+                        encode_pixel(pf, rgba(c >> 24, (c >> 16) & 255, (c >> 8) & 255, c & 255), line + x * bpp);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if (pf == 0) {
-                for (u32 x = 0; x < s.w; x++) *(u32 *)(dst + tiled_offset(x, my, s.w, 4)) = le32(src[column[x]]);
-                continue;
-            }
-            for (u32 x = 0; x < s.w; x++) {
-                const u32 c = src[(u32)(x * s.sx)];
-                encode_pixel(pf, rgba(c >> 24, (c >> 16) & 255, (c >> 8) & 255, c & 255), dst + tiled_offset(x, my, s.w, bpp));
+                if (pf == 0) {
+                    for (u32 x = 0; x < s.w; x++) *(u32 *)(dst + tiled_offset(x, my, s.w, 4)) = le32(src[column[x]]);
+                    continue;
+                }
+                for (u32 x = 0; x < s.w; x++) {
+                    const u32 c = src[(u32)(x * read_sx)];
+                    encode_pixel(pf, rgba(c >> 24, (c >> 16) & 255, (c >> 8) & 255, c & 255), dst + tiled_offset(x, my, s.w, bpp));
+                }
             }
         }
     }
-    free(st.image);
+    if (rb_stat) readback_profile_lap(rb_stat->convert, readback_phase);
+    rb_add(2, rb_phase);
+    rb_phase = profile_readback_details ? prof_now() : 0;
+    if (rb_phase) {
+        rb_bytes += st.imageSize;
+        rb_completed++;
+    }
+    if (!linear_cached) free(st.image);
+    if (!small_cached) free(small.surface.image);
+    rb_add(3, rb_phase);
+    if (rb_stat) { readback_profile_lap(rb_stat->cleanup, readback_phase); ++rb_stat->complete; }
     return true;
 }
 
-void write_back(Surface &s, const surface_readback::Spans &owned) {
-    if (s.depth || !s.gpu_newer || owned.empty()) return;
-    u8 *guest = pptr(s.addr);
-    if (!guest) return;
-    const bool whole = owned.size() == 1 && owned[0].lo == s.addr && owned[0].hi == (u64)s.addr + s.bytes();
-    std::unique_ptr<u8, decltype(&free)> converted(whole ? nullptr : (u8 *)malloc(s.bytes()), &free);
-    if (!whole && !converted) return;  // keep GPU ownership if a partial readback cannot be staged
-    if (!read_back_pixels(s, whole ? guest : converted.get())) return;
-    surface_readback::copy_owned(guest, whole ? guest : converted.get(), s.addr, owned, vtx_invalidate);
+// Bounded native RGBA8 VRAM images only. The direct path is deliberately
+// independent of title and of small-target reload handling.
+static bool eligible_native_owned_tiles(const Surface &s) {
+    return !s.depth && !s.linear && !s.mem1 && s.fmt == 0 && s.sx == 1.0f && s.sy == 1.0f &&
+        s.w && s.h && s.w <= 256 && s.h <= 256 && !((s.w | s.h) & 7u) &&
+        s.sw == s.w && s.sh == s.tex_h && (u64)s.row0 + s.h == s.sh && s.cb.surface.image &&
+        s.cb.surface.format == GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8 &&
+        s.cb.surface.width == s.sw && s.cb.surface.height == s.sh &&
+        s.addr >= mem::VRAM_PADDR && (u64)s.addr + s.bytes() <= (u64)mem::VRAM_PADDR + mem::VRAM_SIZE &&
+        pptr(s.addr) && pptr(s.addr + s.bytes() - 1) && !((uintptr_t)pptr(s.addr) & 3u);
+}
+static void report_owned_readbacks() {
+    if (readback_allocation_failures || vertex_stream_reason[2])
+        LOG("[renderer-memory] readback allocation failures %llu, vertex allocation fallbacks %llu\n",
+            (unsigned long long)readback_allocation_failures, (unsigned long long)vertex_stream_reason[2]);
+    readback_allocation_failures = 0;
+    vertex_stream_reason[2] = 0;
+    if (direct_owned_tile_readback || paired_surface_readback) LOG("[owned-readback] direct %llu bytes %llu pairs %llu tail_bytes %llu allocation_fallback %llu\n",
+        (unsigned long long)direct_readback_calls, (unsigned long long)direct_readback_bytes,
+        (unsigned long long)paired_readback_count, (unsigned long long)paired_readback_tail_bytes, (unsigned long long)paired_readback_alloc_fail);
+    direct_readback_calls = direct_readback_bytes = paired_readback_count = paired_readback_tail_bytes = paired_readback_alloc_fail = 0;
+}
+// Match the ordinary write_back ownership commit. No surface is retired or
+// assigned a new draw version. Only the bytes already owned are published.
+static void publish_owned_readback(Surface &s, u8 *guest, const surface_readback::Spans &owned) {
+    surface_readback::copy_owned(guest, guest, s.addr, owned, vtx_invalidate);
     memory_fills.forget(s.addr, s.bytes());
     DCFlushRange(guest, s.bytes());
     s.gpu_newer = false;
     s.written.clear();
 }
+// All staging is allocated and validated before queueing anything. Separate
+// host images remain alive through one common fence. Cemu keeps its original
+// synchronous path (LINEAR_SPECIAL is not ordered like hardware copies).
+static bool read_overlapping_pair(u32 in, u32 out, u32 size, u32 in_wg, u32 out_wg) {
+    if (!paired_surface_readback || !partial_tile_readback || in_cemu) return false;
+    u32 bytes;
+    if (!paired_readback::gapped_range(size, in_wg, out_wg, bytes)) return false;
+    auto pair = paired_readback::select<Surface>(surfaces, in, bytes, eligible_native_owned_tiles);
+    if (!pair.first || pair.first->image() == pair.tail->image() ||
+        !paired_readback::same_image_copy(pair.first->addr, pair.first->w, pair.first->h, in, out, size, in_wg, out_wg)) return false;
+    constexpr auto reason = ReadbackReason::guest;
+    Surface *src[2] = {pair.first, pair.tail};
+    const surface_readback::Spans *owned[2] = {&pair.first_owned, &pair.tail_owned};
+    GX2Surface st[2]{};
+    u8 *guest[2] = {pptr(src[0]->addr), pptr(src[1]->addr)};
+    const OSTime setup = profile_readback_details ? prof_now() : 0;
+    OSTime paired_phase = profile_readback_details ? OSGetSystemTime() : 0;
+    for (u32 i = 0; i < 2; ++i) {
+        auto &f = st[i];
+        f.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+        f.width = src[i]->sw; f.height = src[i]->sh;
+        f.depth = f.mipLevels = 1;
+        f.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
+        f.aa = GX2_AA_MODE1X;
+        f.use = GX2_SURFACE_USE_TEXTURE;
+        f.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+        GX2CalcSurfaceSizeAndAlignment(&f);
+        if (!f.imageSize || f.imageSize > (256u << 10) || !f.alignment || f.pitch < src[i]->w ||
+            (u64)f.pitch * f.height * 4 > f.imageSize || !guest[i]) return false;
+        f.image = (i ? paired_tail_scratch : rb_linear_scratch).acquire(f.imageSize, f.alignment, false);
+        if (!f.image) { ++paired_readback_alloc_fail; return false; }
+    }
+    ReadbackProfileStat *stats[2] = {readback_profile_stat(*src[0], reason), readback_profile_stat(*src[1], reason)};
+    for (u32 i = 0; i < 2; ++i) {
+        used(*src[i]);
+        flush_surface(*src[i]);
+        DCInvalidateRange(st[i].image, st[i].imageSize);
+        if (stats[i]) {
+            ++stats[i]->calls;
+            stats[i]->staged_bytes += st[i].imageSize;
+            for (const auto &span : *owned[i]) stats[i]->owned_bytes += span.hi - span.lo;
+        }
+    }
+    // Attribute shared setup/context/wait to the first member exactly once.
+    if (stats[0]) readback_profile_lap(stats[0]->setup, paired_phase);
+    rb_add(0, setup);
+    OSTime copy = profile_readback_details ? prof_now() : 0;
+    for (u32 i = 0; i < 2; ++i) {
+        GX2CopySurface(&src[i]->cb.surface, 0, 0, &st[i], 0, 0);
+        if (stats[i]) readback_profile_lap(stats[i]->submit, paired_phase);
+    }
+    restore_context();
+    if (stats[0]) readback_profile_lap(stats[0]->context, paired_phase);
+    draw_done();
+    if (stats[0]) readback_profile_lap(stats[0]->wait, paired_phase);
+    for (u32 i = 0; i < 2; ++i) {
+        DCInvalidateRange(st[i].image, st[i].imageSize);
+        if (stats[i]) readback_profile_lap(stats[i]->invalidate, paired_phase);
+    }
+    rb_add(1, copy);
+    OSTime convert = profile_readback_details ? prof_now() : 0;
+    // Both selections were validated before submission. The whole prefix
+    // and complete owned tail tiles are disjoint, even in guest memory.
+    rb_rgba8_tiles((const u32 *)st[0].image, st[0].pitch, src[0]->w, src[0]->h, src[0]->row0, (u32 *)guest[0]);
+    if (stats[0]) readback_profile_lap(stats[0]->convert, paired_phase);
+    rb_rgba8_owned_tiles((const u32 *)st[1].image, st[1].pitch, src[1]->w, src[1]->h, src[1]->row0,
+                        (u32 *)guest[1], src[1]->addr, *owned[1]);
+    if (stats[1]) readback_profile_lap(stats[1]->convert, paired_phase);
+    rb_add(2, convert);
+    for (u32 i = 0; i < 2; ++i) {
+        publish_owned_readback(*src[i], guest[i], *owned[i]);
+        if (stats[i]) { readback_profile_lap(stats[i]->publish, paired_phase); ++stats[i]->complete; }
+        if (convert) { rb_bytes += st[i].imageSize; ++rb_completed; }
+    }
+    st_readbacks += 2;
+    native_readback_staging_hits += 2;
+    ++paired_readback_count;
+    for (const auto &span : *owned[1]) paired_readback_tail_bytes += span.hi - span.lo;
+    return true;
+}
+void write_back(Surface &s, const surface_readback::Spans &owned, ReadbackReason reason) {
+    if (s.depth || !s.gpu_newer || owned.empty()) return;
+    u8 *guest = pptr(s.addr);
+    if (!guest) return;
+    const bool whole = owned.size() == 1 && owned[0].lo == s.addr && owned[0].hi == (u64)s.addr + s.bytes();
+    if (!whole && direct_owned_tile_readback && partial_tile_readback && !in_cemu && eligible_native_owned_tiles(s) &&
+        paired_readback::complete_tiles(s.addr, s.bytes(), owned)) {
+        if (read_back_pixels(s, guest, &owned, reason, true)) {
+            auto *rb_stat = readback_profile_stat(s, reason);
+            OSTime phase = readback_profile_now(rb_stat);
+            publish_owned_readback(s, guest, owned);
+            if (rb_stat) readback_profile_lap(rb_stat->publish, phase);
+            ++direct_readback_calls;
+            for (const auto &span : owned) direct_readback_bytes += span.hi - span.lo;
+            return;
+        }
+        // No guest bytes changed on a failed staging allocation/validation.
+    }
+    // write_back is synchronous on the renderer thread; this scratch is not
+    // shared with GX2 staging or exposed as a texture. Fall back for large images.
+    u8 *scratch = !whole && reuse_renderer_allocations ? (u8 *)guest_readback_scratch.acquire(s.bytes(), 64, false) : nullptr;
+    if (scratch) ++reuse_scratch_reuses;
+    std::unique_ptr<u8, decltype(&free)> converted(whole || scratch ? nullptr : (u8 *)malloc(s.bytes()), &free);
+    u8 *dst = whole ? guest : scratch ? scratch : converted.get();
+    if (!dst) { ++readback_allocation_failures; return; }  // keep GPU ownership if staging fails
+    if (!read_back_pixels(s, dst, whole ? nullptr : &owned, reason)) return;
+    auto *rb_stat = readback_profile_stat(s, reason);
+    OSTime readback_phase = readback_profile_now(rb_stat);
+    surface_readback::copy_owned(guest, dst, s.addr, owned, vtx_invalidate);
+    memory_fills.forget(s.addr, s.bytes());
+    DCFlushRange(guest, s.bytes());
+    s.gpu_newer = false;
+    s.written.clear();
+    if (rb_stat) readback_profile_lap(rb_stat->publish, readback_phase);
+}
 }  // namespace
 
 // Read every target contributing bytes, keeping newer aliases and later guest writes intact. A target is converted in full so a partial
 // request also materializes its other owned bytes before gpu_newer is cleared.
-void metal_guest_read(u32 paddr, u32 size) {
-    surface_readback::read(surfaces, paddr, size, [](Surface &s, const surface_readback::Spans &owned) {
+static void metal_guest_read_reason(u32 paddr, u32 size, ReadbackReason reason) {
+    u32 callbacks = 0;
+    surface_readback::read(surfaces, paddr, size, [paddr, size, reason, &callbacks](Surface &s, const surface_readback::Spans &owned) {
+        if (profile_readback_details) ++callbacks;
+        if (kMeasure) {
+            static u32 traced;
+            if (traced++ < 64) {
+                u64 bytes = 0;
+                for (const auto &span : owned) bytes += span.hi - span.lo;
+                LOG("[readback-detail] request %08x + %u -> surface %08x %ux%u, owns %llu/%u bytes\n",
+                    paddr, size, s.addr, s.w, s.h, (unsigned long long)bytes, s.bytes());
+            }
+        }
         used(s);
-        write_back(s, owned);
+        write_back(s, owned, reason);
     });
+    readback_request(reason, callbacks);
+}
+void metal_guest_read(u32 paddr, u32 size) {
+    metal_guest_read_reason(paddr, size, ReadbackReason::guest);
 }
 void metal_guest_prewrite(u32, u32) {}
 
@@ -3848,6 +4713,31 @@ void begin_blit() {
     GX2SetColorControl(GX2_LOGIC_OP_COPY, 0, FALSE, TRUE);
     GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0,
                              (GX2ChannelMask)0, (GX2ChannelMask)0);
+}
+
+// Point sampling selects the old CPU loop's (3*x, row0+3*y) pixels.
+// Quad endpoints account for the destination pixel-center offset.
+void rb_blit_native(Surface &s, GX2ColorBuffer &small) {
+    GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, s.tex.surface.image, s.tex.surface.imageSize);
+    GX2SetColorBuffer(&small, GX2_RENDER_TARGET_0);
+    cur_color = nullptr;
+    begin_blit();
+    GX2SetViewport(0, 0, (float)s.w, (float)s.h, 0, 1);
+    GX2SetScissor(0, 0, s.w, s.h);
+    const float u0 = -1.0f / s.sw, u1 = (3.0f * s.w - 1.0f) / s.sw;
+    const float v0 = ((float)s.row0 - 1.0f) / s.sh;
+    const float v1 = ((float)s.row0 + 3.0f * s.h - 1.0f) / s.sh;
+    const float data[16] = {-1, 1, u0, v0, 1, 1, u1, v0, -1, -1, u0, v1, 1, -1, u1, v1};
+    float *q = (float *)ring_alloc(4 * 16 + 64, 64);
+    memcpy(q, data, sizeof data);
+    DCFlushRange(q, sizeof data);
+    GX2SetAttribBuffer(0, sizeof data, 16, q);
+    GX2SetPixelTexture(&s.tex, 0);
+    GX2SetPixelSampler(&lut_sampler, 0);
+    GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, 4, 0, 1);
+    GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
+                  small.surface.image, small.surface.imageSize);
+    state_lost = true;
 }
 
 // A texture that changed: the tile rows that did (rows, or all of them), as their bytes are in the game's memory, to the ring, and a draw of
@@ -4476,9 +5366,538 @@ bool transfer_source(const Surface &s) {
 }
 }  // namespace
 
+// Accept only complete RGBA8 tiles and bounded, disjoint VRAM writes.
+// Preserve the ordinary CPU paths for other formats, layouts and aliases.
+static bool valid_vram_range(u32 addr, u32 bytes) {
+    return bytes && addr >= mem::VRAM_PADDR &&
+           (u64)addr + bytes <= (u64)mem::VRAM_PADDR + mem::VRAM_SIZE &&
+           pptr(addr) && pptr(addr + bytes - 1);
+}
+static bool is_power_of_two(u32 n) { return n && !(n & (n - 1)); }
+static bool gpu_copy_scale_valid(const Surface &s) {
+    return s.sx == s.sy && (s.sx == 1.0f || s.sx == 3.0f) &&
+           s.sw == s.w * (u32)s.sx && s.sh == s.tex_h * (u32)s.sy &&
+           s.row0 + s.h * (u32)s.sy == s.sh;
+}
+static bool eligible_gpu_copy_source(const Surface &s) {
+    return !s.depth && !s.linear && s.fmt == 0 && s.gpu_newer &&
+           !((s.w | s.h) & 7u) && s.w && s.h && s.w <= 1024 && s.h <= 1024 &&
+           gpu_copy_scale_valid(s) && valid_vram_range(s.addr, s.bytes()) && surface_wholly_owned(s);
+}
+static bool gpu_copy_delayed_overlap(u32 addr, u32 bytes) {
+    for (const LastTransfer &t : last_transfer)
+        if (t.src && surface_readback::overlaps(surface_readback::bounds(addr, bytes),
+                                               surface_readback::bounds(t.out_paddr, t.out_size))) return true;
+    return false;
+}
+// A previous scene can leave a larger, scaled copy at the same address.
+// Retire only a dormant, ordinary color-copy allocation; preserve every byte
+// it still owns before releasing it. Never retire a live draw/display target,
+// a pinned checkpoint, or a delayed transfer source. No game address special case.
+static bool can_retire_gpu_copy(Surface &s, u32 addr, u32 bytes) {
+    if (s.addr != addr || s.bytes() < bytes || s.depth || s.linear || s.lcd_bottom ||
+        !s.copy || !s.gpu_chain || s.fmt != 0 || s.mem1 || s.shared_depth ||
+        !s.image() || !gpu_copy_scale_valid(s) || !valid_vram_range(s.addr, s.bytes()) ||
+        s.last_use == use_counter || s.in_list || &s == cur_color || &s == cur_depth ||
+        &s == depth_owner || transfer_source(s) || gpu_copy_delayed_overlap(s.addr, s.bytes()) ||
+        menu_shot[0].tex == &s.tex || menu_shot[1].tex == &s.tex || wiiu::menu_open() ||
+        std::find(read_targets.begin(), read_targets.end(), &s) != read_targets.end()) return false;
+#ifdef RECOMP_RESUMABLE
+    if (s.checkpoint_pins) return false;
+#endif
+    // A vague guest flush without tracked byte ranges is not sufficient proof
+    // that the remaining GPU bytes can be materialized safely.
+    if (s.gpu_newer && s.guest_newer &&
+        (s.written_after != s.drawn || s.written.empty())) return false;
+    return true;
+}
+static bool retire_gpu_copy(Surface &s) {
+    const auto owned = surface_readback::owned(s, surfaces);
+    u32 preserved = 0;
+    if (s.gpu_newer && !owned.empty()) {
+        for (const auto &span : owned) preserved += (u32)(span.hi - span.lo);
+        write_back(s, owned, ReadbackReason::retire);
+        if (s.gpu_newer) return false; // allocation/readback failed: keep original owner
+        mark_textures(s.addr, s.bytes(), true);
+    }
+    if (!surface_readback::retire(s, surfaces)) return false;
+    // The old image may still be referenced by submitted GPU commands. Fence
+    // before freeing, even if no CPU readback was needed.
+    draw_done();
+    restore_context();
+    state_sent_valid = false;
+    split_mip_cache.valid = split_mip_cache.ready = false;
+    const auto it = std::find_if(surfaces.begin(), surfaces.end(), [&](const auto &p) { return p.get() == &s; });
+    if (it == surfaces.end()) return false;
+    if (kMeasure) LOG("[copy-retirement] retired copy %08x %ux%u, %u KB allocation, preserved %u guest bytes\n",
+                      s.addr, s.w, s.h, s.image_size() >> 10, preserved);
+    free(s.image()); // can_retire_gpu_copy excludes MEM1/shared-depth storage
+    surfaces.erase(it);
+    next_surface_retirement = 0;
+    ++copy_retirement_replaced;
+    copy_retirement_preserved += preserved;
+    return true;
+}
+static Surface *prepare_gpu_copy_destination(u32 addr, u32 w, u32 h) {
+    const u32 bytes = w * h * 4;
+    if (!valid_vram_range(addr, bytes) || gpu_copy_delayed_overlap(addr, bytes)) return nullptr;
+    Surface *obsolete = nullptr;
+    for (const auto &s : surfaces) {
+        if (!surface_readback::overlaps(surface_readback::bounds(addr, bytes),
+                                       surface_readback::bounds(s->addr, s->bytes()))) continue;
+        if (!s->depth && s->addr == addr && s->w == w && s->h == h && s->fmt == 0 &&
+            is_native_gpu_copy(*s) && gpu_copy_scale_valid(*s) && s->sx == 1.0f && !s->mem1 && !transfer_source(*s)) continue;
+        // Validate all overlaps before changing any ownership. Multiple
+        // incompatible aliases stay on the original CPU fallback path.
+        if (obsolete || !can_retire_gpu_copy(*s, addr, bytes)) { ++copy_retirement_blocked; return nullptr; }
+        obsolete = s.get();
+    }
+    if (obsolete) {
+        if (!retire_gpu_copy(*obsolete)) { ++copy_retirement_blocked; return nullptr; }
+    }
+    Surface native{};
+    // Like the padded copy, this is optional: do not take the fatal surface
+    // allocation path just to accelerate a transfer. The caller can fall back.
+    Surface *dst = get_surface(addr, w, h, 0, false, &native, nullptr, nullptr, false, true);
+    return dst && dst->sx == 1.0f && dst->sy == 1.0f && dst->sw == w && dst->sh == h &&
+        dst->row0 == 0 && dst->image() ? dst : nullptr;
+}
+// One blit; target/source coordinates are GX2 image rows (bottom-up guest).
+static void gpu_copy_blit(GX2ColorBuffer &dst, GX2Texture &src, u32 x, u32 y, u32 w, u32 h,
+                    float u0, float v0, float u1, float v1, GX2Sampler &sampler) {
+    GX2SetColorBuffer(&dst, GX2_RENDER_TARGET_0);
+    cur_color = nullptr;
+    begin_blit();
+    GX2SetViewport((float)x, (float)y, (float)w, (float)h, 0, 1);
+    GX2SetScissor(x, y, w, h);
+    float *q = (float *)ring_alloc(4 * 16 + 64, 64);
+    const float data[16] = {-1, 1, u0, v0, 1, 1, u1, v0, -1, -1, u0, v1, 1, -1, u1, v1};
+    memcpy(q, data, sizeof data);
+    DCFlushRange(q, sizeof data);
+    GX2SetAttribBuffer(0, sizeof data, 16, q);
+    GX2SetPixelTexture(&src, 0);
+    GX2SetPixelSampler(&sampler, 0);
+    GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, 4, 0, 1);
+    GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
+                  dst.surface.image, dst.surface.imageSize);
+    state_lost = true;
+}
+// Sample the same native pixel positions as the CPU readback loop.
+static void gpu_copy_native_rect(Surface &src, GX2ColorBuffer &dst, u32 x, u32 y, u32 w, u32 h, u32 dy) {
+    const float f = src.sx, phase = (1.0f - f) * 0.5f;
+    const float u0 = (x * f + phase) / src.sw;
+    const float u1 = ((x + w) * f + phase) / src.sw;
+    const float v0 = (src.sh - (y + h) * f + phase) / src.sh;
+    const float v1 = (src.sh - y * f + phase) / src.sh;
+    used(src);
+    flush_surface(src);
+    GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, src.tex.surface.image, src.tex.surface.imageSize);
+    gpu_copy_blit(dst, src.tex, 0, dy, w, h, u0, v0, u1, v1, lut_sampler);
+}
+static void publish_gpu_copy(Surface &dst) {
+    dst.first_use = dst.linear = dst.lcd_bottom = false;
+    dst.copy = dst.gpu_chain = dst.gpu_newer = dst.written_since_flush = true;
+    dst.guest_newer = false;
+    dst.written.clear();
+    dst.drawn = ++gpu_writes;
+    used(dst);
+    memory_fills.forget(dst.addr, dst.bytes());
+    vtx_invalidate(dst.addr, dst.bytes());
+    mark_textures(dst.addr, dst.bytes(), true);
+    ++st_gpu_copies;
+}
+// A whole row of tiles is 8 pixels tall. Each DMA row's width/gap is
+// expressed in 16-byte units, while each RGBA8 tile is 256 bytes.
+static bool gpu_copy_rect_layout(u32 sw, u32 sh, u32 offset, u32 size, u32 wg,
+                           u32 &x, u32 &y, u32 &w, u32 &h) {
+    const u32 run = (wg & 0xffff) * 16, gap = (wg >> 16) * 16;
+    if (!sw || !sh || sw > 1024 || sh > 1024 || ((sw | sh) & 7u) || !run || !gap ||
+        ((run | gap | offset) & 255u) || (run + gap) != sw * 32 || !size || size % run) return false;
+    const u32 stride = sw * 32, rows = size / run;
+    if (rows > sh / 8 || offset / stride >= sh / 8) return false;
+    x = (offset % stride) / 32;
+    y = (offset / stride) * 8;
+    w = run / 32;
+    h = rows * 8;
+    return x <= sw && w <= sw - x && y <= sh && h <= sh - y &&
+           is_power_of_two(w) && is_power_of_two(h) && w >= 8 && h >= 8 && w <= 1024 && h <= 1024;
+}
+static bool copy_gpu_tile_rectangle(u32 in, u32 out, u32 size, u32 in_wg, u32 out_wg) {
+    if (!(in_wg >> 16) || (out_wg >> 16) || !valid_vram_range(out, size)) return false;
+    Surface *src = nullptr;
+    u32 x = 0, y = 0, w = 0, h = 0;
+    for (auto &s : surfaces) {
+        if (in < s->addr || (u64)in >= (u64)s->addr + s->bytes() || !eligible_gpu_copy_source(*s)) continue;
+        u32 tx, ty, tw, th;
+        if (!gpu_copy_rect_layout(s->w, s->h, in - s->addr, size, in_wg, tx, ty, tw, th)) continue;
+        if (!src || s->drawn > src->drawn) { src = s.get(); x = tx; y = ty; w = tw; h = th; }
+    }
+    if (!src || surface_readback::overlaps(surface_readback::bounds(src->addr, src->bytes()),
+                                          surface_readback::bounds(out, size))) return false;
+    Surface *dst = prepare_gpu_copy_destination(out, w, h);
+    if (!dst) return false;
+    gpu_copy_native_rect(*src, dst->cb, x, y, w, h, 0);
+    publish_gpu_copy(*dst);
+    ++gpu_copy_rect_copies;
+    if (kMeasure) {
+        static bool logged;
+        if (!logged) { logged = true; LOG("[gpu-rect-copy] active: %08x -> %08x rect %u,%u %ux%u\n", in, out, x, y, w, h); }
+    }
+    return true;
+}
+// Copy complete RGBA8 tiles with gaps in both layouts. The
+// destination's full texture extent is learned from a recent actual texture
+// use (or an existing native copy), never inferred from a rounded DMA size.
+// Each DMA row is a row of 8x8 tiles, in units of 16 bytes.
+static bool gapped_tile_rect(u32 sw, u32 sh, u32 offset, u32 size, u32 wg,
+                          u32 &x, u32 &y, u32 &w, u32 &h) {
+    const u32 run = (wg & 0xffff) * 16, gap = (wg >> 16) * 16;
+    if (!sw || !sh || sw > 1024 || sh > 1024 || ((sw | sh) & 7u) ||
+        !run || !gap || ((run | gap | offset) & 255u) ||
+        run + gap != sw * 32 || !size || size % run) return false;
+    const u32 stride = sw * 32, rows = size / run;
+    if (rows > sh / 8) return false;
+    x = (offset % stride) / 32;
+    y = (offset / stride) * 8;
+    w = run / 32;
+    h = rows * 8;
+    return x <= sw && w <= sw - x && y <= sh && h <= sh - y;
+}
+static bool gapped_tile_copy(u32 in, u32 out, u32 size, u32 in_wg, u32 out_wg) {
+    if (!(in_wg >> 16) || !(out_wg >> 16) ||
+        (in_wg & 0xffff) != (out_wg & 0xffff) || (out & 255u)) return false;
+    const u32 stride = ((out_wg & 0xffff) + (out_wg >> 16)) * 16;
+    if (stride % 256 || !is_power_of_two(stride / 32) || stride / 32 > 512) return false;
+    const u32 dw = stride / 32;
+    Surface *src = nullptr;
+    u32 x = 0, y = 0, w = 0, h = 0;
+    for (auto &s : surfaces) {
+        if (in < s->addr || (u64)in >= (u64)s->addr + s->bytes() || !eligible_gpu_copy_source(*s)) continue;
+        u32 tx, ty, tw, th;
+        if (!gapped_tile_rect(s->w, s->h, in - s->addr, size, in_wg, tx, ty, tw, th)) continue;
+        if (!src || s->drawn > src->drawn) { src = s.get(); x = tx; y = ty; w = tw; h = th; }
+    }
+    if (!src || w >= dw || h > 512 || w > 512) return false;
+
+    // An older mipmapped texture from a battle must not permanently veto
+    // a more recently sampled single-level texture at the same guest address.
+    u32 dh = 0;
+    u64 newest = 0;
+    bool seen = false;
+    for (const auto &t : textures) {
+        if (t->addr != out || t->last_use + 2 < use_counter) continue;
+        if (!seen || t->last_use > newest) { newest = t->last_use; seen = true; }
+    }
+    for (const auto &t : textures) {
+        if (t->addr != out || t->last_use + 2 < use_counter ||
+            (track_copy_lifecycle && t->last_use != newest)) continue;
+        if (t->w != dw || t->fmt != 0 || t->levels != 1 ||
+            !is_power_of_two(t->h) || t->h > 512 || t->h < h ||
+            t->bytes != dw * t->h * 4 || (dh && dh != t->h)) {
+            ++surface_lifecycle_metadata_blocked;
+            return false;
+        }
+        dh = t->h;
+    }
+    // When the ordinary texture ages out, a compatible native copy remains
+    // evidence of its dimensions. Incompatible dormant copies are considered
+    // for retirement only after the full destination range has been checked.
+    for (const auto &s : surfaces) {
+        if (s->addr != out) continue;
+        if (!is_native_gpu_copy(*s) || s->w != dw || !is_power_of_two(s->h) ||
+            s->h > 512 || s->h < h || (dh && dh != s->h)) {
+            if (track_copy_lifecycle && seen) continue;
+            ++surface_lifecycle_metadata_blocked;
+            return false;
+        }
+        dh = s->h;
+    }
+    if (!dh) return false;
+    u32 dx, dy, cw, ch;
+    if (!gapped_tile_rect(dw, dh, 0, size, out_wg, dx, dy, cw, ch) ||
+        dx || dy || cw != w || ch != h) return false;
+    const u32 bytes = dw * dh * 4;
+    const auto range = surface_readback::bounds(out, bytes);
+    if (!valid_vram_range(out, bytes) || gpu_copy_delayed_overlap(out, bytes) ||
+        surface_readback::overlaps(range, surface_readback::bounds(src->addr, src->bytes()))) return false;
+    const auto reusable = [&](Surface &s) {
+        if (s.addr != out || s.w != dw || s.h != dh || !is_native_gpu_copy(s) ||
+            !gpu_copy_scale_valid(s) || s.sx != 1.0f || s.mem1 || s.row0 || !s.image() || s.in_list ||
+            &s == cur_color || &s == cur_depth || transfer_source(s) ||
+            (s.gpu_newer && !surface_wholly_owned(s))) return false;
+#ifdef RECOMP_RESUMABLE
+        if (s.checkpoint_pins) return false;
+#endif
+        return true;
+    };
+    const auto can_retire = [&](Surface &s) {
+        // Use the existing protection and writeback path, but permit a
+        // different base address when the guest ranges overlap. Never evict a
+        // copy used in either of the last two presents.
+        return track_copy_lifecycle && &s != src && use_counter >= s.last_use &&
+            use_counter - s.last_use >= 2 && can_retire_gpu_copy(s, s.addr, s.bytes());
+    };
+    const auto overlaps_dst = [&](const Surface &s) {
+        return surface_readback::overlaps(range, surface_readback::bounds(s.addr, s.bytes()));
+    };
+    Surface *dst = nullptr;
+    // Validate every alias before changing ownership; even if recovery is
+    // blocked, ordinary CPU copies remain available for this frame.
+    for (const auto &s : surfaces) {
+        if (!overlaps_dst(*s)) continue;
+        if (!dst && reusable(*s)) { dst = s.get(); continue; }
+        if (!can_retire(*s)) { ++surface_lifecycle_alias_blocked; return false; }
+    }
+    // Retirement preserves owned bytes and records exclusions in older views.
+    // A retained destination may lose GPU ownership during this process; seed
+    // it from guest memory again if so. No vector of raw aliases survives erase.
+    for (;;) {
+        Surface *obsolete = nullptr;
+        for (const auto &s : surfaces)
+            if (s.get() != dst && overlaps_dst(*s)) { obsolete = s.get(); break; }
+        if (!obsolete) break;
+        if (!retire_gpu_copy(*obsolete)) { ++surface_lifecycle_alias_blocked; return false; }
+        ++surface_lifecycle_retired;
+    }
+    if (dst && dst->gpu_newer && !surface_wholly_owned(*dst)) {
+        // Cannot publish the untouched rows from a partially stale image.
+        // Fall back rather than invent ownership or overwrite newer guest data.
+        ++surface_lifecycle_alias_blocked;
+        return false;
+    }
+    // Seed the entire native texture from authoritative guest memory before
+    // the first partial blit. Later copies keep the untouched columns/rows on
+    // the GPU. A conflicting guest write goes through the old ownership path.
+    if (!dst) {
+        Surface native{};
+        dst = get_surface(out, dw, dh, 0, false, &native, nullptr, nullptr, false, true);
+        if (!dst || dst->sw != dw || dst->sh != dh || dst->row0 || !dst->image()) return false;
+    }
+    if (!dst->gpu_newer) {
+        upload_target(*dst);
+        flush_surface(*dst);
+        ++gapped_copy_seeds;
+    }
+    gpu_copy_native_rect(*src, dst->cb, x, y, w, h, dh - h);
+    // Do not let an already composed mip chain survive a changed level.
+    if (split_mip_cache.valid && surface_readback::overlaps(range, surface_readback::bounds(split_mip_cache.addr, 696320)))
+        split_mip_cache.valid = split_mip_cache.ready = split_mip_cache.prefix_checked = false;
+    publish_gpu_copy(*dst);
+    ++gapped_copy_count;
+    if (gxt()) LOG("[gxt] padded copy %08x -> %08x rect %u,%u %ux%u into %ux%u\n", in, out, x, y, w, h, dw, dh);
+    if (kMeasure) {
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            LOG("[gapped-copy] active %08x -> %08x rect %u,%u %ux%u into %ux%u\n", in, out, x, y, w, h, dw, dh);
+        }
+    }
+    return true;
+}
+// GPU scratch is in the existing fenced ring. No CPU reads of it, and no
+// persistent aliases: both blits consume it before the ring can reuse it.
+static bool gpu_copy_temp_rgba(GX2Surface &f, u32 w, u32 h, bool target) {
+    f = {};
+    f.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    f.width = w; f.height = h; f.depth = f.mipLevels = 1;
+    f.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
+    f.aa = GX2_AA_MODE1X;
+    f.use = target ? (GX2SurfaceUse)(GX2_SURFACE_USE_COLOR_BUFFER | GX2_SURFACE_USE_TEXTURE) : GX2_SURFACE_USE_TEXTURE;
+    f.tileMode = target ? GX2_TILE_MODE_DEFAULT : GX2_TILE_MODE_LINEAR_ALIGNED;
+    GX2CalcSurfaceSizeAndAlignment(&f);
+    if (!f.imageSize || !f.alignment || (u64)f.imageSize + f.alignment > RING_SIZE / 3 / 4) return false;
+    f.image = ring_alloc(f.imageSize, f.alignment);
+    if (target) for_gpu_writes(f.image, f.imageSize);
+    return true;
+}
+static void gpu_copy_texture_view(GX2Texture &t, const GX2Surface &f) {
+    t = {};
+    t.surface = f;
+    t.viewNumMips = t.viewNumSlices = 1;
+    t.compMap = 0x00010203;
+    GX2InitTextureRegs(&t);
+}
+// A suffix of the requested texture is a GPU surface, the leading tile
+// rows are still ordinary guest bytes. Compose a native image in the ring,
+// then halve it and keep the resulting mip levels as ordinary tracked copies.
+// Bilinear UNORM rounding may differ by one from the CPU's integer average.
+static bool copy_gpu_mip_downscale(u32 in, u32 out, u32 in_dims, u32 out_dims, u32 flags) {
+    if (flags != 0x02000020 || in_dims != out_dims) return false;
+    const u32 w = in_dims & 0xffff, h = in_dims >> 16;
+    if (!is_power_of_two(w) || !is_power_of_two(h) || w < 16 || h < 16 || w > 512 || h > 512 ||
+        !valid_vram_range(in, w * h * 4) || !valid_vram_range(out, w * h) ||
+        surface_readback::overlaps(surface_readback::bounds(in, w * h * 4), surface_readback::bounds(out, w * h))) return false;
+    const u64 end = (u64)in + w * h * 4;
+    Surface *src = nullptr;
+    u32 prefix = 0;
+    for (auto &s : surfaces) {
+        if (s->addr < in || s->w != w || (u64)s->addr + s->bytes() != end || !eligible_gpu_copy_source(*s)) continue;
+        const u32 off = s->addr - in;
+        if (off % (w * 32)) continue;
+        const u32 rows = off / (w * 4);
+        if (rows + s->h != h || (!rows && !is_native_gpu_copy(*s))) continue;
+        if (!src || s->drawn > src->drawn) { src = s.get(); prefix = rows; }
+    }
+    if (!src) return false;
+    const u32 prefix_bytes = prefix * w * 4;
+    if (prefix) {
+        if (gpu_copy_delayed_overlap(in, prefix_bytes)) return false;
+        for (const auto &s : surfaces)
+            if (!s->depth && s->gpu_newer && surface_readback::overlaps(surface_readback::bounds(in, prefix_bytes),
+                surface_readback::bounds(s->addr, s->bytes()))) return false;
+    }
+    Surface *dst = prepare_gpu_copy_destination(out, w / 2, h / 2);
+    if (!dst) return false;
+    GX2ColorBuffer scratch{};
+    GX2Texture prefix_tex{}, composed{};
+    GX2Texture *sample = &src->tex;
+    if (prefix || src->sx != 1.0f) {
+        if (!gpu_copy_temp_rgba(scratch.surface, w, h, true)) return false;
+        scratch.viewNumSlices = 1;
+        GX2InitColorBufferRegs(&scratch);
+        if (prefix) {
+            GX2Surface f{};
+            if (!gpu_copy_temp_rgba(f, w, prefix, false)) return false;
+            // The CPU prefix is decoded exactly, not cleared or replaced by
+            // the unused padding rows of the tracked render target.
+            decode_level(pptr(in), w, prefix, 0, (u32 *)f.image, f.pitch);
+            GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, f.image, f.imageSize);
+            gpu_copy_texture_view(prefix_tex, f);
+            gpu_copy_blit(scratch, prefix_tex, 0, h - prefix, w, prefix, 0, 0, 1, 1, lut_sampler);
+        }
+        gpu_copy_native_rect(*src, scratch, 0, 0, w, src->h, 0);
+        gpu_copy_texture_view(composed, scratch.surface);
+        sample = &composed;
+    } else {
+        used(*src);
+        flush_surface(*src);
+        GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, src->tex.surface.image, src->tex.surface.imageSize);
+    }
+    gpu_copy_blit(dst->cb, *sample, 0, 0, w / 2, h / 2, 0, 0, 1, 1, blit_sampler);
+    publish_gpu_copy(*dst);
+    ++gpu_copy_mip_copies;
+    if (prefix) ++gpu_copy_prefix_copies;
+    if (kMeasure) {
+        static bool logged, logged_chain;
+        if (prefix ? !logged : !logged_chain) {
+            (prefix ? logged : logged_chain) = true;
+            LOG("[gpu-mip-copy] active: %08x -> %08x %ux%u, guest prefix %u rows\n", in, out, w, h, prefix);
+        }
+    }
+    return true;
+}
+
+// Assemble the supported four-level split layout. The
+// first level has a 96-row guest prefix and a 416-row rendered suffix. All
+// three smaller levels must have complete, current GPU ownership. Reject
+// other layouts instead of inventing mips or publishing stale guest bytes.
+static bool prepare_split_mip(u32 addr, u32 w, u32 h, u32 fmt, u32 levels) {
+    constexpr u32 prefix = 96, total = 696320;
+    if (!split_mip_enabled || in_cemu || w != 256 || h != 512 || fmt != 0 || levels != 4 ||
+        !valid_vram_range(addr, total)) return false;
+    if (split_mip_cache.ready) return split_mip_cache.addr == addr;
+    // Do not replace a texture already prepared for another unit of this draw.
+    if (gpu_copy_delayed_overlap(addr, total)) { ++split_mip_rejects; return false; }
+    const auto leading = surface_readback::bounds(addr, prefix * w * 4);
+    for (const auto &s : surfaces)
+        if (s->gpu_newer && surface_readback::overlaps(leading, surface_readback::bounds(s->addr, s->bytes()))) {
+            ++split_mip_rejects; return false;
+        }
+    Surface *part[4]{};
+    u32 level_addr = addr;
+    for (u32 l = 0; l < 4; ++l) {
+        const u32 lw = w >> l, lh = h >> l;
+        const u32 start = level_addr + (l == 0 ? prefix * w * 4 : 0);
+        const u32 rows = lh - (l == 0 ? prefix : 0);
+        for (auto &s : surfaces) {
+            if (s->addr != start || s->w != lw || s->h != rows || !s->image() ||
+                !eligible_gpu_copy_source(*s) || (l && (!is_native_gpu_copy(*s) || s->sx != 1.0f || s->row0))) continue;
+            if (!part[l] || s->drawn > part[l]->drawn) part[l] = s.get();
+        }
+        if (!part[l]) { ++split_mip_rejects; return false; }
+        level_addr += lw * lh * 4;
+    }
+    bool unchanged = split_mip_cache.valid && split_mip_cache.addr == addr;
+    for (u32 l = 0; l < 4; ++l)
+        unchanged = unchanged && split_mip_cache.version[l] == part[l]->drawn &&
+            split_mip_cache.image[l] == part[l]->image() && split_mip_cache.sw[l] == part[l]->sw && split_mip_cache.sh[l] == part[l]->sh;
+    if (unchanged && (!split_mip_cache.prefix_checked || split_mip_cache.checked_list != vtx_list))
+        unchanged = memcmp(split_mip_cache.prefix, pptr(addr), sizeof split_mip_cache.prefix) == 0;
+    if (unchanged) {
+        split_mip_cache.checked_list = vtx_list;
+        split_mip_cache.prefix_checked = split_mip_cache.ready = true;
+        for (auto *s : part) used(*s);
+        ++split_mip_hits;
+        return true;
+    }
+    GX2Surface &f = split_mip_cache.tex.surface;
+    if (!f.image) {
+        split_mip_cache.tex = {};
+        f.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+        f.width = w; f.height = h; f.depth = 1; f.mipLevels = 4;
+        f.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
+        f.aa = GX2_AA_MODE1X;
+        f.use = (GX2SurfaceUse)(GX2_SURFACE_USE_TEXTURE | GX2_SURFACE_USE_COLOR_BUFFER);
+        f.tileMode = GX2_TILE_MODE_DEFAULT;
+        GX2CalcSurfaceSizeAndAlignment(&f);
+        const u64 bytes = (u64)f.imageSize + f.mipmapSize;
+        if (!f.imageSize || !f.mipmapSize || !f.alignment || bytes > 2u * 1024 * 1024) return false;
+        f.image = memalign(f.alignment, (u32)bytes);
+        if (!f.image) return false;
+        f.mipmaps = (u8 *)f.image + f.imageSize;
+        for_gpu_writes(f.image, (u32)bytes);
+        split_mip_cache.tex.viewNumMips = 4;
+        split_mip_cache.tex.viewNumSlices = 1;
+        split_mip_cache.tex.compMap = 0x00010203;
+        GX2InitTextureRegs(&split_mip_cache.tex);
+    }
+    GX2ColorBuffer base{};
+    GX2Surface pre{};
+    if (!gpu_copy_temp_rgba(base.surface, w, h, true) || !gpu_copy_temp_rgba(pre, w, prefix, false)) return false;
+    base.viewNumSlices = 1;
+    GX2InitColorBufferRegs(&base);
+    GX2Texture pre_tex{};
+    // Copy the exact prefix used by the GPU; never fill it with padding.
+    memcpy(split_mip_cache.prefix, pptr(addr), sizeof split_mip_cache.prefix);
+    decode_level(split_mip_cache.prefix, w, prefix, 0, (u32 *)pre.image, pre.pitch);
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, pre.image, pre.imageSize);
+    gpu_copy_texture_view(pre_tex, pre);
+    gpu_copy_blit(base, pre_tex, 0, h - prefix, w, prefix, 0, 0, 1, 1, lut_sampler);
+    gpu_copy_native_rect(*part[0], base, 0, 0, w, h - prefix, 0);
+    GX2CopySurface(&base.surface, 0, 0, &f, 0, 0);
+    for (u32 l = 1; l < 4; ++l) {
+        used(*part[l]);
+        flush_surface(*part[l]);
+        GX2CopySurface(&part[l]->cb.surface, 0, 0, &f, l, 0);
+    }
+    GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, f.image, f.imageSize);
+    GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, f.mipmaps, f.mipmapSize);
+    restore_context();
+    split_mip_cache.addr = addr;
+    split_mip_cache.checked_list = vtx_list;
+    split_mip_cache.valid = split_mip_cache.ready = split_mip_cache.prefix_checked = true;
+    for (u32 l = 0; l < 4; ++l) {
+        split_mip_cache.version[l] = part[l]->drawn;
+        split_mip_cache.image[l] = part[l]->image();
+        split_mip_cache.sw[l] = part[l]->sw; split_mip_cache.sh[l] = part[l]->sh;
+    }
+    ++split_mip_builds;
+    static bool logged;
+    if (!logged) { logged = true; LOG("[split-mip-cache] GPU four-level binding active: %08x %ux%u, guest prefix %u rows\n", addr, w, h, prefix); }
+    return true;
+}
+
 static Surface *display_transfer_source(u32 addr, u32 w, u32 h, bool own_size, bool depth_copy) {
     const auto compatible = [&](const Surface &s) {
-        return s.w == w && s.h == h && !s.guest_newer && (s.sy > 1 || s.gpu_chain || (own_size && s.gpu_newer));
+        if (s.w != w || s.h != h || s.guest_newer || !(s.sy > 1 || s.gpu_chain || (own_size && s.gpu_newer))) return false;
+        // The padded native copy may still exist after a newer battle surface
+        // claims most of its bytes. Sampling that old image would bypass the
+        // mixed-owner readback used by the CPU converter.
+        if (track_copy_lifecycle && is_native_gpu_copy(s) && !surface_wholly_owned(s)) {
+            ++surface_lifecycle_stale_transfers;
+            return false;
+        }
+        return true;
     };
     if (!depth_copy) return find_surface(addr, false, compatible);
 
@@ -4509,6 +5928,17 @@ static bool gpu_copy_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_
     rt_scale(out_w, out_h, sx, sy);
     // tiles in, tiles out (0x20 without 0x02): a texture
     const bool own_size = sy <= 1 && (flags & 0x22) == 0x20 && out_paddr >= mem::VRAM_PADDR && out_paddr < mem::VRAM_PADDR + mem::VRAM_SIZE;
+    // Diagnostic only: compare the ordinary guest-memory converter with the
+    // GPU path for small, tiled RGBA8 2x2 downscales. No title/address match.
+    // Leave screens, depth copies and other transfer formats alone.
+    if (force_cpu_offscreen && own_size && flags == 0x02000020 && out_w && out_h &&
+        out_w <= 256 && out_h <= 256) {
+        if (++cpu_offscreen_fallbacks == 1 && kMeasure)
+            LOG("[cpu-offscreen] CPU reference %08x -> %08x %ux%u -> %ux%u\n",
+                in_paddr, out_paddr, in_w, in_h, out_w, out_h);
+        return false;
+    }
+    if (gpu_copy_mip_enabled && copy_gpu_mip_downscale(in_paddr, out_paddr, in_dims, out_dims, flags)) return true;
     if ((flip && crop) || in_w < out_w0 || in_h < out_h0) return false;
     // Ever Oasis copies D24S8 as RGBA8 for its focus mask. Guest memory
     // contains the clear value, not the GPU's depth; a CPU transfer therefore
@@ -4517,7 +5947,28 @@ static bool gpu_copy_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_
     const bool depth_copy = ps_depth_copy && g_game.program_id == 0x00040000001a4800ULL
         && (flags & 0x7722) == 0x20;
     Surface *src = display_transfer_source(in_paddr, in_w, in_h, own_size, depth_copy);
-    if (!src) return false;
+    if (!src) {
+        if (kMeasure && flags == 0x02000020) {
+            static u32 misses;
+            if (misses++ < 16) {
+                LOG("[transfer-probe] no exact source: %08x -> %08x %ux%u -> %ux%u flags %08x\n",
+                    in_paddr, out_paddr, in_w, in_h, out_w, out_h, flags);
+                unsigned shown = 0;
+                for (const auto &candidate : surfaces) {
+                    const Surface &s = *candidate;
+                    const u64 end = (u64)in_paddr + (u64)in_w * in_h * 4;
+                    const u64 lo = std::max((u64)in_paddr, (u64)s.addr);
+                    const u64 hi = std::min(end, (u64)s.addr + s.bytes());
+                    if (lo < hi && shown++ < 8)
+                        LOG("[transfer-probe] intersecting source: %08x %ux%u fmt %u depth %u guest_newer %u gpu_newer %u chain %u scale %.2f, request offset %llu, overlap %llu, draw %llu\n",
+                            s.addr, s.w, s.h, s.fmt, (unsigned)s.depth, (unsigned)s.guest_newer,
+                            (unsigned)s.gpu_newer, (unsigned)s.gpu_chain, s.sy,
+                            (unsigned long long)(lo - in_paddr), (unsigned long long)(hi - lo), (unsigned long long)s.drawn);
+                }
+            }
+        }
+        return false;
+    }
     // A small destination still accepts a downsample of an enlarged source.
     // Requiring the source to be 1:1 rejected every such effect pass and
     // forced a GPU readback followed by a CPU conversion and texture upload.
@@ -4768,8 +6219,13 @@ static bool tile_run_copy(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_ga
     return true;
 }
 
-bool gx2_texture_copy(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_gap, u32 out_width_gap) {
+static bool gx2_texture_copy_impl(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_gap, u32 out_width_gap) {
     if (linear_copy_on_gpu(in_paddr, out_paddr, size, in_width_gap, out_width_gap)) return true;
+    if (gpu_copy_rect_enabled && (in_width_gap >> 16)) {
+        gx2_flush_cpu_batch();
+        if (copy_gpu_tile_rectangle(in_paddr, out_paddr, size, in_width_gap, out_width_gap)) return true;
+        if (gapped_copy_enabled && gapped_tile_copy(in_paddr, out_paddr, size, in_width_gap, out_width_gap)) return true;
+    }
     Surface *src = find_surface(in_paddr, false, [&](const Surface &t) { return t.gpu_newer && !t.guest_newer && t.sy > 1 && size == t.bytes(); });
     if (!src) return tile_run_copy(in_paddr, out_paddr, size, in_width_gap, out_width_gap);
     const u32 bpp = src->bytes() / (src->w * src->h), tile_row = src->w * 8 * bpp;
@@ -4834,10 +6290,35 @@ bool gx2_texture_copy(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_gap, u
     return true;
 }
 
+// Track the copies that actually fall back to guest memory, including row gaps.
+bool gx2_texture_copy(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_gap, u32 out_width_gap) {
+    if (gx2_texture_copy_impl(in_paddr, out_paddr, size, in_width_gap, out_width_gap)) return true;
+    if (kMeasure && size) {
+        static u32 traced;
+        const u32 gap = (in_width_gap >> 16) * 16;
+        const u32 width = gap ? (in_width_gap & 0xffff) * 16 : size;
+        if (width && traced < 48) {
+            const u64 end = (u64)in_paddr + (u64)((size - 1) / width) * (width + gap) + (size - 1) % width + 1;
+            for (const auto &s : surfaces) {
+                if (!s->depth && s->gpu_newer && (u64)in_paddr < (u64)s->addr + s->bytes() && (u64)s->addr < end) {
+                    ++traced;
+                    LOG("[texture-copy-fallback] fallback %08x -> %08x size %u gaps %08x %08x, overlaps GPU %08x %ux%u fmt %u guest_newer %u scale %.2f\n",
+                        in_paddr, out_paddr, size, in_width_gap, out_width_gap, s->addr, s->w, s->h, s->fmt, (unsigned)s->guest_newer, s->sy);
+                    break;
+                }
+            }
+        }
+    }
+    // The CPU copy still runs exactly as before. Only pre-materialize the
+    // selected alias pair on this narrow fallback, not on arbitrary reads.
+    read_overlapping_pair(in_paddr, out_paddr, size, in_width_gap, out_width_gap);
+    return false;
+}
+
 // The first draw into a target starts from what the game left in its memory, as on a 3DS: Tomodachi composes each Mii's face over a transparent texture it never
 // clears with the GPU. Cemu's memory starts zeroed, so it looked right there; a console's holds whatever was freed last, and faces came out speckled with it.
 // A screen-sized target is drawn larger than its memory and every game paints it over anyway, so only 1:1 targets are started this way.
-static void upload_target(Surface &s) {
+static void upload_target(Surface &s, bool quiet) {
     const u8 *src = pptr(s.addr);
     if (s.depth || !src || s.sy > 1) return;
     GX2Surface st;
@@ -4857,7 +6338,7 @@ static void upload_target(Surface &s) {
     memset(st.image, 0, (size_t)s.row0 * st.pitch * 4);
     decode_level(src, s.w, s.h, s.fmt, (u32 *)st.image + (size_t)s.row0 * st.pitch, st.pitch);
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, st.image, st.imageSize);
-    LOG("[gx2] target %08x %ux%u starts from guest memory, image %08x\n", s.addr, s.w, s.h, (u32)(uintptr_t)s.cb.surface.image);
+    if (!quiet) LOG("[gx2] target %08x %ux%u starts from guest memory, image %08x\n", s.addr, s.w, s.h, (u32)(uintptr_t)s.cb.surface.image);
     GX2CopySurface(&st, 0, 0, &s.cb.surface, 0, 0);  // the GPU's own copy, as write_back uses the other way: no draw state of ours to get wrong on a console
     restore_context();
     s.written_since_flush = true;
@@ -5090,7 +6571,7 @@ void gx2_cpu_will_read(u32 paddr, u32 size) {
         const u64 source_bytes = (u64)(t.in_dims & 0xffff) * (t.out_dims >> 16) * pixel_bytes((t.flags >> 8) & 7);
         if (offset + source_bytes > t.src->bytes()) continue;
         std::unique_ptr<u8, decltype(&free)> snapshot((u8 *)malloc(t.src->bytes()), &free);
-        if (!snapshot || !read_back_pixels(*t.src, snapshot.get())) continue;
+        if (!snapshot || !read_back_pixels(*t.src, snapshot.get(), nullptr, ReadbackReason::transfer)) continue;
         const u8 *src = snapshot.get() + offset;
         u8 *dst = pptr(t.out_paddr);
         if (src && dst) {
@@ -5100,7 +6581,7 @@ void gx2_cpu_will_read(u32 paddr, u32 size) {
             t.src = nullptr;  // The whole copy is now in memory; replaying it would undo newer writes.
         }
     }
-    metal_guest_read(paddr, size);
+    metal_guest_read_reason(paddr, size, ReadbackReason::cpu_read);
 }
 
 // A list's floats and indices are read in place in guest memory, and a real GPU only gets to them some time after they're queued. The game takes the list's
@@ -5114,12 +6595,15 @@ void gx2_cpu_will_read(u32 paddr, u32 size) {
 // only what the memory held before, and the face was bare (2026-11-11). Not a target whose last picture the scene sampled where it lay: that is a
 // texture the game draws to (Tomodachi Life's faces), and reading it back each time would only hold the GPU up.
 void gx2_finish_list() {
+    u32 callbacks = 0;
     for (Surface *s : read_targets) {
         s->in_list = false;
         if (s->was_sampled) continue;
-        write_back(*s, surface_readback::owned(*s, surfaces));
+        if (profile_readback_details) ++callbacks;
+        write_back(*s, surface_readback::owned(*s, surfaces), ReadbackReason::list);
         mark_textures(s->addr, s->bytes(), true);  // other textures in that memory are whatever it holds now
     }
+    if (callbacks) readback_request(ReadbackReason::list, callbacks);
     read_targets.clear();
     GX2Flush();
     if (!++vtx_list) vtx_invalidate(0, ~0u);
@@ -5534,6 +7018,29 @@ void gfx_thread_init() {
     GX2ClearColor(drc_cb, 0, 0, 0, 1);
     restore_context();
     wiiu::fs_begin(0xC006);
+    // Enable the validated renderer paths. Diagnostic overrides isolate
+    // individual subsystems when investigating compatibility regressions.
+    reuse_renderer_allocations = true;
+    validate_raw_vertex_copy = true;
+    bypass_vertex_pool = wiiu::debug_flag("vertexpooloff");
+    if (wiiu::debug_flag("vertexcacheoff")) use_vtx_cache = false;
+    // Detailed vertex and readback timings are opt-in; basic recovery
+    // counters remain available without them.
+    profile_vertex_details = wiiu::debug_flag("rendererprofile");
+    compact_integer_fetch = validate_raw_vertex_copy;
+    repack_fixed_vertices = true;
+    profile_readback_details = profile_vertex_details;
+    LOG("[readback-profile] readback profile %u\n", (u32)profile_readback_details);
+    direct_owned_tile_readback = true;
+    paired_surface_readback = true;
+    LOG("[owned-readback] direct owned tiles %u paired aliases %u\n", (u32)direct_owned_tile_readback, (u32)paired_surface_readback);
+    LOG("[vertex-cache] exact copy %u pool bypass %u cache %u\n", (u32)validate_raw_vertex_copy,
+        (u32)bypass_vertex_pool, (u32)use_vtx_cache);
+    LOG("[vertex-layout] Vertex layout profile %u compact integer fetch %u fixed repack %u\n",
+        (u32)profile_vertex_details, (u32)compact_integer_fetch, (u32)repack_fixed_vertices);
+    LOG("[allocation-reuse] reuse enabled %u\n", (u32)reuse_renderer_allocations);
+    reload_small_targets = true;
+    LOG("[target-reload] small target reload %u\n", (u32)reload_small_targets);
     draw_trace_enabled = wiiu::debug_flag("drawtrace");
     if (draw_trace_enabled)
         OSReport("[3dii-u draw] enabled: one frame per %u presents, up to %u distinct states\n",
@@ -5547,6 +7054,25 @@ void gfx_thread_init() {
     // check_ports.py's runs say they're in Cemu, which has no decoder for signed bytes made into floats and leaves such an attribute out
     // (NSMB2's world map lost its ground, 2026-11-11): there the CPU makes them. The console's GPU fetches them itself.
     in_cemu = wiiu::debug_flag("cemu");
+    partial_tile_readback = !wiiu::debug_flag("partialreadbackoff");
+    gapped_copy_enabled = !wiiu::debug_flag("gappedcopyoff");
+    LOG("[gapped-copy] enabled %u\n", (unsigned)gapped_copy_enabled);
+    track_copy_lifecycle = !wiiu::debug_flag("surfaceretirementoff");
+    LOG("[surface-lifecycle] lifecycle %u\n", (unsigned)track_copy_lifecycle);
+    // Keep the hardware-validated starting budget until the larger budget
+    // has been compared on the cleaned-up renderer. Recovery can reduce either.
+    if (!wiiu::debug_flag("texturebudget128"))
+        texture_memory_budget = std::min<u64>(texture_memory_budget, 96ull << 20);
+    LOG("[renderer-memory] startup texture budget %u KB\n", (u32)(texture_memory_budget >> 10));
+    force_cpu_offscreen = wiiu::debug_flag("cpuoffscreen");
+    native_readback_enabled = !wiiu::debug_flag("nativereadbackoff");
+    split_mip_enabled = !wiiu::debug_flag("splitmipoff");
+    gpu_copy_mip_enabled = !wiiu::debug_flag("gpumipcopyoff");
+    LOG("[gpu-copy-config] native readback %u, split mip %u, mip copy %u\n",
+        (unsigned)native_readback_enabled, (unsigned)split_mip_enabled, (unsigned)gpu_copy_mip_enabled);
+    LOG("[readback-config] readback %u, CPU offscreen reference %u, viewport override %d\n",
+        (unsigned)partial_tile_readback, (unsigned)force_cpu_offscreen, viewport_nudge_override.load(std::memory_order_relaxed));
+    LOG("[readback-native] Native staging and tiled conversion enabled\n");
     if (in_cemu) gxt_cpu_attr |= 1;
     screen_smooth.store(g_settings.smooth, std::memory_order_relaxed);
     tv_layout = std::clamp(g_settings.tv_layout, 0, screens::kTvLayouts - 1);
@@ -7287,6 +8813,12 @@ void gfx_shutdown() {
     gpu::vtx_finish_jobs();
     gpu::gx2_flush_cpu_batch();
     GX2DrawDone();
+    gpu::report_readback_profile();
+    gpu::report_owned_readbacks();
+    gpu::rb_release_scratch();
+    gpu::vertex_pool_drain();
+    gpu::release_split_mip();
+    if (reload_small_targets) LOG("[target-reload] prepared %u, uploaded %u, materialized %u, failed %u\n", target_reload_prepared, target_reload_uploaded, target_reload_materialized, target_reload_failed);
 #ifdef RECOMP_FFL_TRIAL
     mii_face::release();
 #endif
@@ -7301,6 +8833,7 @@ void gfx_report_final() {
 // Back from the HOME Menu: the system took MEM1 and WHB has made its own buffers again, so the screens' render targets need
 // new memory too, in the order they first got it. What was in them is gone; the game draws them again every frame.
 void gfx_reacquire() {
+    split_mip_cache.valid = split_mip_cache.ready = split_mip_cache.prefix_checked = false;
     free_whb_depth();
     if (tv_720) tv_720 = tv_to_720();
     if (!tv_720) tv_cb = WHBGfxGetTVColourBuffer();
@@ -7472,6 +9005,14 @@ static void write_report() {
         for (const auto &x : surfaces) surf += x->mem1 ? 0 : (x->depth ? x->db.surface.imageSize : x->cb.surface.imageSize);
         LOG("[prof] memory the renderer holds: textures %u KB, vertex cache %u KB (%u buffers let go), surfaces outside MEM1 %u KB (%u surfaces)\n", (u32)(tex_memory >> 10),
             (u32)(vtx_cache_size >> 10), (u32)(vtx_retired.size()), (u32)(surf >> 10), (u32)surfaces.size());
+        LOG("[renderer-memory] budget %u KB, recovery calls %u, texture retries %u, budget drops %u, recovery freed textures %u KB vertex %u KB\n",
+            (u32)(texture_memory_budget >> 10), memory_recovery_calls, memory_texture_retries, memory_budget_drops,
+            (u32)(memory_texture_freed >> 10), (u32)(memory_vertex_freed >> 10));
+        if (reuse_renderer_allocations) LOG("[allocation-reuse] vertex reuse %u new %u pool %u KB, guest scratch uses %u capacity %u KB\n",
+            vertex_pool_reuses, vertex_pool_new, vertex_pool_bytes >> 10, reuse_scratch_reuses, guest_readback_scratch.capacity >> 10);
+        LOG("[renderer-memory] loaded program payloads: VS %u/%u KB, PS %u/%u KB, fetch %u/%u KB; vertex entries %u, texture entries %u\n",
+            memory_vs_loads, (u32)(memory_vs_bytes >> 10), memory_ps_loads, (u32)(memory_ps_bytes >> 10),
+            memory_fetch_loads, (u32)(memory_fetch_bytes >> 10), (u32)vtx_cache.size(), (u32)textures.size());
         // vertices the CPU shaded instead of the GPU, by why (vertex.cpp)
         static const char *const why[VCPU_COUNT] = {"no compiled shader", "geometry shader", "continued strip"};
         char line[300] = "";
@@ -7506,6 +9047,48 @@ static void write_report() {
     LOG("[index-range] hits %llu misses %llu; CPU storage %u KB; enabled %u\n",
         (unsigned long long)index_range_hits,(unsigned long long)index_range_misses,
         (unsigned)(index_ranges.bytes()>>10),(unsigned)index_range_experiment.load(std::memory_order_relaxed));
+    if (profile_vertex_details) {
+        LOG("[vertex-shadow] shadow checks %llu %.2f ms/flip; hash checks %llu %.2f ms/flip; same-list %llu; live shadow %u KB\n",
+            (unsigned long long)vertex_shadow_checks, (double)OSTicksToMicroseconds(vertex_shadow_ticks) / 1000.0 / flips,
+            (unsigned long long)vertex_hash_checks, (double)OSTicksToMicroseconds(vertex_hash_ticks) / 1000.0 / flips,
+            (unsigned long long)vertex_same_list, vertex_shadow_bytes >> 10);
+        vertex_shadow_checks = vertex_hash_checks = vertex_same_list = vertex_shadow_ticks = vertex_hash_ticks = 0;
+    }
+    if (profile_vertex_details && validate_raw_vertex_copy) {
+        auto ms = [&](u64 ticks) { return (double)OSTicksToMicroseconds(ticks) / 1000.0 / flips; };
+        LOG("[vertex-cache] direct checks %llu hits %llu new %llu checked %llu KB, %.2f ms/flip; streamed %llu\n",
+            (unsigned long long)vertex_exact_checks, (unsigned long long)vertex_exact_hits, (unsigned long long)vertex_exact_new,
+            (unsigned long long)(vertex_exact_bytes >> 10), ms(vertex_exact_ticks), (unsigned long long)vertex_streamed);
+        LOG("[vertex-cache] marked dirty %llu unchanged after write %llu\n",
+            (unsigned long long)vertex_marked, (unsigned long long)vertex_dirty_hits);
+        vertex_marked = vertex_dirty_hits = 0;
+        LOG("[vertex-cache] allocation/ring %.2f fill %.2f flush %.2f new hash/shadow %.2f ms/flip\n",
+            ms(vertex_alloc_ticks), ms(vertex_fill_ticks), ms(vertex_flush_ticks), ms(vertex_build_hash_ticks));
+        vertex_exact_checks = vertex_exact_hits = vertex_exact_new = vertex_exact_bytes = vertex_exact_ticks = 0;
+        vertex_fill_ticks = vertex_flush_ticks = vertex_alloc_ticks = vertex_build_hash_ticks = vertex_streamed = 0;
+    }
+    if (profile_vertex_details) {
+        const char *const kinds[] = {"exact raw", "repacked raw", "CPU s8", "CPU u8", "CPU s16", "unaligned float", "compact integer", "indices"};
+        for (u32 i = 0; i < 8; ++i) {
+            LOG("[vertex-stream] %s count %llu KB %llu fill %.2f ms/flip\n", kinds[i],
+                (unsigned long long)vertex_stream_count[i], (unsigned long long)(vertex_stream_bytes[i] >> 10),
+                (double)OSTicksToMicroseconds(vertex_stream_ticks[i]) / 1000.0 / flips);
+            vertex_stream_count[i] = vertex_stream_bytes[i] = vertex_stream_ticks[i] = 0;
+        }
+        LOG("[vertex-stream] reasons bypass %llu first %llu allocation failure %llu\n",
+            (unsigned long long)vertex_stream_reason[0], (unsigned long long)vertex_stream_reason[1],
+            (unsigned long long)vertex_stream_reason[2]);
+        vertex_stream_reason[0] = vertex_stream_reason[1] = 0;
+        for (u32 i = 0; i < 4; ++i) {
+            LOG("[vertex-layout] fmt %u incompatible %llu forced CPU %llu packed %llu\n", i,
+                (unsigned long long)vertex_layout_rejected[i], (unsigned long long)vertex_layout_forced[i],
+                (unsigned long long)(i < 3 ? vertex_layout_packed[i] : 0));
+            vertex_layout_rejected[i] = vertex_layout_forced[i] = 0;
+            if (i < 3) vertex_layout_packed[i] = 0;
+        }
+    }
+    LOG("[split-mip-cache] builds %u hits %u rejects %u\n", split_mip_builds, split_mip_hits, split_mip_rejects);
+    split_mip_builds = split_mip_hits = split_mip_rejects = 0;
     index_range_hits=index_range_misses=0;
     st_attr_verts = st_attr_bytes = st_attr_streams = st_vtx_hits = st_vtx_misses = 0;
     if (ds_built > 10 * flips) {  // states built by the hundred per flip: which registers keep changing between the builds
@@ -7540,6 +9123,37 @@ static void write_report() {
     } else if (gt_broken) LOG("[prof] GPU per flip: no memory for its stamps\n");
     LOG("[gx2] %u read backs, %u gpu copies, last upload %08x %ux%u fmt %u levels %u dirty %d\n", st_readbacks, st_gpu_copies, last_reupload.addr, last_reupload.w, last_reupload.h, last_reupload.fmt,
         last_reupload.levels, last_reupload.dirty);
+    if (rb_completed) {
+        auto rb_ms = [&](unsigned phase) {
+            return (double)OSTicksToMicroseconds(rb_ticks[phase]) / 1000.0 / flips;
+        };
+        LOG("[readback-prof] %.2f completed/flip, %.2f MiB staged/flip | ms/flip: setup %.2f copy+sync %.2f convert %.2f free %.2f total %.2f\n",
+            rb_completed / flips, (double)rb_bytes / (1048576.0 * flips),
+            rb_ms(0), rb_ms(1), rb_ms(2), rb_ms(3), rb_ms(0) + rb_ms(1) + rb_ms(2) + rb_ms(3));
+    }
+    report_readback_profile();
+    report_owned_readbacks();
+    memset(rb_ticks, 0, sizeof rb_ticks);
+    rb_bytes = 0;
+    rb_completed = 0;
+    if (gpu_copy_rect_copies || gpu_copy_mip_copies || gpu_copy_materialized)
+        LOG("[gpu-copies] rect %u, mip %u (prefix %u), layout materializations %u\n",
+            gpu_copy_rect_copies, gpu_copy_mip_copies, gpu_copy_prefix_copies, gpu_copy_materialized);
+    gpu_copy_rect_copies = gpu_copy_mip_copies = gpu_copy_prefix_copies = gpu_copy_materialized = 0;
+    if (gapped_copy_count || gapped_copy_seeds)
+        LOG("[gapped-copy] copies %u, guest seeds %u\n", gapped_copy_count, gapped_copy_seeds);
+    gapped_copy_count = gapped_copy_seeds = 0;
+    if (surface_lifecycle_retired || surface_lifecycle_alias_blocked || surface_lifecycle_stale_transfers || surface_lifecycle_metadata_blocked)
+        LOG("[surface-lifecycle] retired %u, alias blocked %u, stale transfers %u, metadata blocked %u\n",
+            surface_lifecycle_retired, surface_lifecycle_alias_blocked, surface_lifecycle_stale_transfers, surface_lifecycle_metadata_blocked);
+    surface_lifecycle_retired = surface_lifecycle_alias_blocked = surface_lifecycle_stale_transfers = surface_lifecycle_metadata_blocked = 0;
+    LOG("[copy-retirement] replacements %u, preserved guest bytes %u, blocked %u\n", copy_retirement_replaced, copy_retirement_preserved, copy_retirement_blocked);
+    copy_retirement_replaced = copy_retirement_preserved = copy_retirement_blocked = 0;
+    LOG("[partial-readback] partial %u, tiles converted %llu skipped %llu, native staging %u, CPU offscreen %u\n",
+        partial_tile_reads, (unsigned long long)partial_readback_tiles_converted, (unsigned long long)partial_readback_tiles_skipped,
+        native_readback_staging_hits, cpu_offscreen_fallbacks);
+    partial_tile_reads = native_readback_staging_hits = cpu_offscreen_fallbacks = 0;
+    partial_readback_tiles_converted = partial_readback_tiles_skipped = 0;
     st_readbacks = st_gpu_copies = 0;
     memset(prof, 0, sizeof prof);
     st_syncs = st_luts = st_flushes = st_rehashes = 0;

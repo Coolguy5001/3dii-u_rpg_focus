@@ -25,7 +25,7 @@ def main():
     records = source[source.index('struct LastTransfer {'):source.index('namespace {', source.index('struct LastTransfer {'))]
     lookup = function(source, 'Surface *get_surface(')
     lookup = lookup[:lookup.index('    auto s = std::make_unique<Surface>();')] + '    return nullptr;\n}\n'
-    copy = function(source, 'bool gx2_texture_copy(')
+    copy = function(source, 'static bool gx2_texture_copy_impl(').replace('static bool gx2_texture_copy_impl(', 'bool gx2_texture_copy(', 1)
     layout = copy[copy.index('    dst->gpu_chain = true;'):copy.index('    flush_surface(*src);')]
     copy = (copy[:copy.index('    Surface *dst =')] + '    Surface *dst = &copy_target;\n' + layout
             + '    copy_size = {w, h};\n    return true;\n}\n')
@@ -34,6 +34,8 @@ def main():
     production += function(source, 'constexpr bool color_has_alpha(') + '\n' + function(source, 'constexpr u32 surface_comp_map(')
     production += '\n' + lookup + '\n' + records
     production += '\ntemplate <class Match>\n' + function(source, 'Surface *find_surface(u32 addr, bool depth, Match match)')
+    production += '\n' + function(source, 'static bool is_native_gpu_copy(')
+    production += '\n' + function(source, 'static bool surface_wholly_owned(')
     production += '\n' + function(source, 'static Surface *display_transfer_source(')
     production += '\n' + copy
     production += '\n' + source[source.index('constexpr u32 SLICES ='):source.index('// A word every 128 bytes')]

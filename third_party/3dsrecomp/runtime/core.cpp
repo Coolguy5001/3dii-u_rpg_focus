@@ -231,18 +231,60 @@ u32 hle_alloc(u32 size, u32 align) {
 // game that has any), and kernel.cpp lets it map nothing here: that stretch, about 100 MB of the block, is a heap for the host's largest needs.
 static MEMHeapHandle lent_heap;
 static u32 lent_from, lent_to;
+// Publish the initialized heap to the periodic sampler. No heap queries on the
+// hot allocation path, and no locks or allocations added to the fatal handler.
+static std::atomic<MEMHeapHandle> lent_stats_heap{nullptr};
+static std::atomic<u32> lent_stats_capacity{0};
+static std::atomic<u32> borrowed_ok{0}, fallback_ok{0}, host_failures{0};
+static std::atomic<u32> last_failed_size{0}, last_failed_align{0};
 
 void lend(u32 from, u32 to) {
     if (lent_heap || to < from + (8 << 20)) return;
     lent_heap = MEMCreateExpHeapEx(g_mem + from, to - from, MEM_HEAP_FLAG_USE_LOCK);  // the GPU's thread and the game's threads both ask
-    if (lent_heap) lent_from = from, lent_to = to;
+    if (lent_heap) {
+        lent_from = from;
+        lent_to = to;
+        if (kMeasure) {
+            lent_stats_capacity.store(to - from, std::memory_order_relaxed);
+            lent_stats_heap.store(lent_heap, std::memory_order_release);
+        }
+    }
 }
 
 bool lent(u32 addr, u32 size) { return lent_heap && addr < lent_to && addr + size > lent_from; }
 
 void *host_alloc(u32 align, u32 size) {
     void *p = lent_heap ? MEMAllocFromExpHeapEx(lent_heap, size, (int)align) : nullptr;
-    return p ? p : memalign(align, size);
+    if (p) {
+        if (kMeasure) borrowed_ok.fetch_add(1, std::memory_order_relaxed);
+        return p;
+    }
+    p = memalign(align, size);
+    if (kMeasure) {
+        if (p) fallback_ok.fetch_add(1, std::memory_order_relaxed);
+        else {
+            last_failed_size.store(size, std::memory_order_relaxed);
+            last_failed_align.store(align, std::memory_order_relaxed);
+            host_failures.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return p;
+}
+
+HostHeapStats host_heap_stats() {
+    HostHeapStats s{};
+    if (MEMHeapHandle h = lent_stats_heap.load(std::memory_order_acquire)) {
+        s.capacity = lent_stats_capacity.load(std::memory_order_relaxed);
+        // These are two separate, locked allocator queries, not an atomic snapshot.
+        s.free_bytes = MEMGetTotalFreeSizeForExpHeap(h);
+        s.largest_256 = MEMGetAllocatableSizeForExpHeapEx(h, 256);
+    }
+    s.borrowed_ok = borrowed_ok.load(std::memory_order_relaxed);
+    s.fallback_ok = fallback_ok.load(std::memory_order_relaxed);
+    s.failures = host_failures.load(std::memory_order_relaxed);
+    s.last_failed_size = last_failed_size.load(std::memory_order_relaxed);
+    s.last_failed_align = last_failed_align.load(std::memory_order_relaxed);
+    return s;
 }
 
 void host_free(void *p) {

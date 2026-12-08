@@ -15,7 +15,9 @@ static std::array<u8, 64> memory;
 static bool fail_allocate, fail_read, fail_destination;
 static unsigned readbacks, conversions, flushes;
 static void *replay_malloc(size_t n) { return fail_allocate ? nullptr : std::malloc(n); }
-static bool read_back_pixels(Surface &, u8 *pixels) {
+enum class ReadbackReason : u32 { guest, texture, reload, retire, transfer, list, cpu_read };
+static bool read_back_pixels(Surface &, u8 *pixels, const surface_readback::Spans *owned, ReadbackReason reason) {
+    assert(!owned && reason == ReadbackReason::transfer);
     ++readbacks;
     if (fail_read) return false;
     memset(pixels, 7, 32);
@@ -31,7 +33,7 @@ static void transfer_convert(const u8 *src, u8 *dst, u32, u32, u32) {
     memcpy(dst, src, 32);
 }
 static void DCFlushRange(u8 *, u32) { ++flushes; }
-static void metal_guest_read(u32, u32) {}
+static void metal_guest_read_reason(u32, u32, ReadbackReason reason) { assert(reason == ReadbackReason::cpu_read); }
 static struct Fills { void forget(u32, u32) {} } memory_fills;
 #define malloc replay_malloc
 #include "deferred_transfer_production.inc"
