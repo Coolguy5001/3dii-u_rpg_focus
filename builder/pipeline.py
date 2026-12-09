@@ -665,7 +665,7 @@ def build(a):
     print(f'Renderer: {renderer.profile}; mask {renderer.mask}; enhanced memory {renderer.memory}; starting texture budget {renderer.budget} MiB', flush=True)
     print(f'Renderer implementation: {renderer.implementation}; native flags: {" ".join(renderer.flags())}', flush=True)
     if renderer.profile == 'rpg':
-        print('FE reference GX2 source: a47526d244ee7f914cd499cbe2642ef651f670fa; legacy diagnostics only', flush=True)
+        print('FE settings V2 benchmark derived from a47526d244ee7f914cd499cbe2642ef651f670fa; startup file fe-settings-v2.txt; enhanced memory fixed on', flush=True)
     extra_flags = renderer.flags() + (['-DRECOMP_CLASSIC_MENU'] if a.menu_style == 'classic' else [])
     args = types.SimpleNamespace(jobs=a.jobs, force=False, extra_flags=' '.join(extra_flags), only=None, opt=None)
     original_stdout = sys.stdout

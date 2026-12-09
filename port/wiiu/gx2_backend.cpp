@@ -2,7 +2,7 @@
 #if defined(THREEDII_RPG_REFERENCE)
 #include "gx2_backend_upstream_reference.inc"
 #elif defined(THREEDII_RPG_VALIDATED)
-#include "gx2_backend_fe_reference.inc"
+#include "gx2_backend_fe_settings_v2.inc"
 #else
 // The PICA200 on GX2. Modeled on runtime/gpu/metal.mm, with the same division of labour: registers are decoded by the shared code
 // in runtime/gpu, and this file turns each draw into GPU state. Shaders are compiled ahead of time (tools/shadergen_main.cpp); a

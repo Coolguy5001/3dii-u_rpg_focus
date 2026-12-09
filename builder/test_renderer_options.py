@@ -94,7 +94,7 @@ class RendererOptions(unittest.TestCase):
                 condition += ' || (defined(THREEDII_RPG_MEMORY) && !THREEDII_RPG_MEMORY)'
             branch = f'{condition}\n#include "{ref.name}"\n'
             if stem.endswith('gx2_backend'):
-                branch += '#elif defined(THREEDII_RPG_VALIDATED)\n#include "gx2_backend_fe_reference.inc"\n'
+                branch += '#elif defined(THREEDII_RPG_VALIDATED)\n#include "gx2_backend_fe_settings_v2.inc"\n'
             self.assertIn(branch + '#else\n', source)
             self.assertTrue(source.rstrip().endswith('#endif // THREEDII_RPG_REFERENCE'))
 
