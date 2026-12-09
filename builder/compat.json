@@ -97,6 +97,7 @@
     "00040000001B4E00": {"name": "Miitopia", "status": "Limited", "note": "Checked Mii setup and naming. Gameplay past setup is unverified. The game needs Mii files from your 3DS system dump."},
     "00040000001B5000": {"note": "Explored and fought wild Pokémon."},
     "00040000001B5100": {"note": "Explored and fought wild Pokémon."},
+    "00040000001B8700": {"name": "Minecraft: New Nintendo 3DS Edition", "status": "Limited", "note": "Playtest report #242: didn't work. The game menu launches and loads fine. However, whenever you try to create a new world, the game freezes and get's stuck at the \"Building Terrain\" (loading) screen, and you cannot make/load into a world."},
     "00040000001BB200": {"name": "Metroid: Samus Returns", "status": "Limited", "note": "Reached the SR388 landing and map. The fix for earlier disappearing visuals still needs a Wii U retest."},
     "00040000001D1C00": {"note": "Played early Mash League microgames in Story mode."},
     "00040000001D6800": {"name": "Yo-kai Watch 3", "note": "Explored the kitchen, won the early Cornfused battle, and returned to Mom."},
