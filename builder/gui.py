@@ -815,9 +815,9 @@ class App(QObject):
             return
         if profile == 'custom':
             opts = renderer_options.resolve(self.game.title_id, profile,
-                self._renderer_mask if self._s['rendererResolved'] != 'upstream' else renderer_options.RPG_MASK,
-                self._s['rendererBudget'] if self._s['rendererResolved'] != 'upstream' else 96,
-                self._s['rendererMemory'] if self._s['rendererResolved'] != 'upstream' else True)
+                self._renderer_mask if self._s['rendererResolved'] != 'upstream' else 0,
+                self._s['rendererBudget'] if self._s['rendererResolved'] != 'upstream' else 128,
+                self._s['rendererMemory'] if self._s['rendererResolved'] != 'upstream' else False)
         else:
             opts = renderer_options.resolve(self.game.title_id, profile)
         self._store_renderer(profile, opts)
@@ -848,20 +848,22 @@ class App(QObject):
 
     @Slot()
     def exportRendererOptions(self):
-        if not self.game or self.busy() or self._s['rendererResolved'] != 'custom':
+        if not self.game or self.busy() or self._s['rendererResolved'] == 'upstream':
             return
+        memory = self._s['rendererMemory']
+        filename = renderer_options.startup_filename(memory)
         path, _ = QFileDialog.getSaveFileName(None, 'Export renderer restart settings',
-                                              'renderer-options.txt', 'Text file (*.txt)')
+                                              filename, 'Text file (*.txt)')
         if not path:
             return
         try:
             with open(path, 'w', encoding='ascii', newline='\n') as out:
-                out.write(renderer_options.startup_text(self._renderer_mask, self._s['rendererBudget']))
+                out.write(renderer_options.startup_text(self._renderer_mask, self._s['rendererBudget'], memory))
         except OSError as e:
             self.tell('Could not export renderer settings', str(e), 'error')
             return
         self.tell('Renderer restart settings exported',
-                  'For a game already built with the Custom renderer, put this file (named renderer-options.txt) in its Wii U common save directory. Restart the game. Enhanced memory management is a build-time choice and cannot be changed by this file. Remove the file to restore the embedded build defaults.')
+                  f'For a game already built with the matching renderer ({"FE V2" if memory else "legacy Custom memory-off"}), put this file (named {filename}) in its Wii U common save directory. Fully restart the game. Memory management is a build-time choice. Remove the file to restore the embedded defaults.')
 
     @Slot(str)
     def setGameLanguage(self, language):

@@ -26,11 +26,13 @@ class RendererOptions(unittest.TestCase):
         self.assertFalse(opts.RPG_MASK & opts.BITS['profile'])
         self.assertTrue(opts.resolve(0, 'rpg').memory)
         self.assertEqual(opts.resolve(0, 'rpg').flags(), ['-DTHREEDII_RPG_VALIDATED=1', '-DTHREEDII_RPG_MEMORY=1'])
-        self.assertEqual(opts.resolve(0, 'rpg').implementation, 'v20-derived-reference')
-        self.assertNotIn('-DTHREEDII_RPG_VALIDATED=1', opts.resolve(0, 'custom', opts.RPG_MASK, 96).flags())
+        self.assertEqual(opts.resolve(0, 'rpg').implementation, 'fe-settings-v2')
+        self.assertIn('-DTHREEDII_RPG_VALIDATED=1', opts.resolve(0, 'custom', opts.RPG_MASK, 96).flags())
+        self.assertNotIn('-DTHREEDII_RPG_VALIDATED=1', opts.resolve(0, 'custom', opts.RPG_MASK, 96, False).flags())
+        self.assertEqual(opts.resolve(0, 'custom', 0, 128, False).implementation, 'legacy-custom-memory-off')
         self.assertFalse(opts.resolve(0, 'upstream').memory)
         self.assertEqual(opts.resolve(0, 'custom', 0, 128).flags(),
-                         ['-DTHREEDII_RPG_MASK=0', '-DTHREEDII_RPG_BUDGET=128', '-DTHREEDII_RPG_MEMORY=1'])
+                         ['-DTHREEDII_RPG_VALIDATED=1', '-DTHREEDII_RPG_MASK=0', '-DTHREEDII_RPG_BUDGET=128', '-DTHREEDII_RPG_MEMORY=1'])
         self.assertEqual(opts.command_args('auto', 0, 128), ['--renderer-profile', 'auto'])
         self.assertEqual(opts.command_args('custom', 0, 64), ['--renderer-profile', 'custom', '--renderer-options', '0', '--renderer-budget', '64', '--renderer-memory', 'on'])
         for bad in (-1, opts.ALL_MASK + 1, True, '3'):
@@ -56,7 +58,10 @@ class RendererOptions(unittest.TestCase):
                 self.assertEqual(opts.saved(title, value), ('auto', opts.resolve(title)))
             self.assertEqual(opts.saved(title, {'profile': 'custom', 'mask': mask, 'budget': 64}),
                              ('custom', opts.Options('custom', mask, 64)))
-        self.assertEqual(opts.startup_text(mask, 64), f'1 {mask} 64\n')
+        self.assertEqual(opts.startup_text(mask, 64), f'2 {mask} 64\n')
+        self.assertEqual(opts.startup_filename(), 'fe-settings-v2.txt')
+        self.assertEqual(opts.startup_filename(False), 'renderer-options.txt')
+        self.assertEqual(opts.startup_text(0, 128, False), '1 0 128\n')
         self.assertEqual(len(opts.rows(mask)), 18)
 
     def test_memory_group(self):
@@ -127,6 +132,11 @@ class RendererOptions(unittest.TestCase):
             self.assertEqual(unit(common+opts.resolve(0, 'custom', 0, 128, False).flags(), name), common+['-DTHREEDII_RPG_MEMORY=0'])
         self.assertEqual(unit(common+ref, 'vertex.cpp'), common)
         self.assertEqual(unit(common+rpg, 'gx2_backend.cpp'), common+rpg)
+        custom = opts.resolve(0, 'custom', 0, 128).flags()
+        self.assertEqual(unit(common+custom, 'gx2_backend.cpp'), common+custom)
+        self.assertEqual(unit(common+custom, 'core.cpp'), common+['-DTHREEDII_RPG_MEMORY=1'])
+        self.assertEqual(unit(common+custom, 'frontend_wiiu.cpp'), common+['-DTHREEDII_RPG_MEMORY=1'])
+        self.assertEqual(unit(common+custom, 'gpu.cpp'), common)
 
     def test_native_schema(self):
         # Compile the real header; compare every possible mask to the Python UI's normalization.

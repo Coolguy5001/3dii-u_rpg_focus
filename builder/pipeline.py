@@ -666,6 +666,8 @@ def build(a):
     print(f'Renderer implementation: {renderer.implementation}; native flags: {" ".join(renderer.flags())}', flush=True)
     if renderer.profile == 'rpg':
         print('FE settings V2 benchmark derived from a47526d244ee7f914cd499cbe2642ef651f670fa; startup file fe-settings-v2.txt; enhanced memory fixed on', flush=True)
+    if renderer.profile == 'custom':
+        print('Custom backend: ' + renderer.implementation + '; embedded mask ' + str(renderer.mask) + '; budget ' + str(renderer.budget) + ' MiB; restart file ' + renderer_options.startup_filename(renderer.memory), flush=True)
     extra_flags = renderer.flags() + (['-DRECOMP_CLASSIC_MENU'] if a.menu_style == 'classic' else [])
     args = types.SimpleNamespace(jobs=a.jobs, force=False, extra_flags=' '.join(extra_flags), only=None, opt=None)
     original_stdout = sys.stdout

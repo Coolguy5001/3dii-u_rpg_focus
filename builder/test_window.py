@@ -148,6 +148,14 @@ try:
     state._load_renderer()
     settle('upstream renderer profile')
     assert state.rendererResolved == 'upstream' and state.rendererBudget == 128
+    state.setRendererProfile('custom')
+    settle('Custom from upstream starts minimal')
+    assert state.rendererResolved == 'custom' and state.rendererBudget == 128 and not state.rendererMemory
+    assert not any(row['checked'] for row in state.rendererOptions)
+    state.setRendererOption('reload', True)
+    assert [row['key'] for row in state.rendererOptions if row['checked']] == ['reload']
+    state.st.get('renderer_options', {}).pop(f'{state.game.title_id:016x}', None)
+    gui.save_settings(state.st)
     state.game = SimpleNamespace(title_id=0x00040000000a0500)
     state._load_renderer()
     assert state.rendererProfile == 'custom' and state.rendererBudget == 128 and not state.rendererMemory

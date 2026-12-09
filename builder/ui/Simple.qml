@@ -473,7 +473,7 @@ ApplicationWindow {
                     }
                     Label {
                         Layout.fillWidth: true; wrapMode: Text.WordWrap
-                        text: app.rendererResolved === "upstream" ? "Original 3Dii U renderer. Switching engines requires a rebuild." : app.rendererResolved === "rpg" ? "FE optimized uses the preserved V20-derived renderer. Changing an option selects Custom." : "Custom FE renderer. Individual changes require a rebuild or a Custom restart file."
+                        text: app.rendererResolved === "upstream" ? "Original 3Dii U renderer. Switching engines requires a rebuild." : app.rendererResolved === "rpg" ? "FE optimized uses the recovered V2 renderer. Editing an option selects Custom." : app.rendererMemory ? "Custom: recovered V2 renderer with selected options. Rebuild to embed settings." : "Experimental Custom: legacy memory-off renderer. Not the strict upstream renderer. Rebuild required."
                     }
                     CheckBox {
                         text: "Enhanced memory management (rebuild required)"
@@ -483,7 +483,7 @@ ApplicationWindow {
                     }
                     Label {
                         Layout.fillWidth: true; wrapMode: Text.WordWrap
-                        text: "Allocation recovery, reusable buffers and optional GPU allocation safety. Restart settings cannot change this choice."
+                        text: "Allocation recovery and buffer reuse. Turning this off selects the experimental legacy Custom backend. Rebuild required."
                     }
                     RowLayout {
                         Label { text: "Texture cache budget:" }
@@ -497,7 +497,7 @@ ApplicationWindow {
                         }
                     }
                     Button {
-                        visible: app.rendererResolved === "custom"
+                        visible: app.rendererResolved !== "upstream"
                         text: "Export restart settings..."
                         enabled: app.hasGame && !win.busy
                         onClicked: app.exportRendererOptions()

@@ -74,15 +74,19 @@ class Options:
 
     @property
     def implementation(self):
-        return {'upstream': 'upstream-reference', 'rpg': 'v20-derived-reference', 'custom': 'custom-configurable'}[self.profile]
+        return ('upstream-reference' if self.profile == 'upstream' else
+                'fe-settings-v2' if self.memory else 'legacy-custom-memory-off')
 
     def flags(self):
         if self.profile == 'upstream':
             return ['-DTHREEDII_RPG_REFERENCE=1']
         if self.profile == 'rpg':
             return ['-DTHREEDII_RPG_VALIDATED=1', '-DTHREEDII_RPG_MEMORY=1']
-        return [f'-DTHREEDII_RPG_MASK={self.mask}', f'-DTHREEDII_RPG_BUDGET={self.budget}',
-                f'-DTHREEDII_RPG_MEMORY={int(self.memory)}']
+        flags = [f'-DTHREEDII_RPG_MASK={self.mask}', f'-DTHREEDII_RPG_BUDGET={self.budget}',
+                 f'-DTHREEDII_RPG_MEMORY={int(self.memory)}']
+        if self.memory:
+            flags.insert(0, '-DTHREEDII_RPG_VALIDATED=1')
+        return flags
 
 
 def resolve(title_id, profile='auto', mask=None, budget=None, memory=None):
@@ -124,9 +128,13 @@ def command_args(profile, mask, budget, memory=True):
     return args
 
 
-def startup_text(mask, budget):
-    opts = resolve(0, 'custom', mask, budget)
-    return f'1 {opts.mask} {opts.budget}\n'
+def startup_filename(memory=True):
+    return 'fe-settings-v2.txt' if memory else 'renderer-options.txt'
+
+
+def startup_text(mask, budget, memory=True):
+    opts = resolve(0, 'custom', mask, budget, memory)
+    return f'{2 if memory else 1} {opts.mask} {opts.budget}\n'
 
 
 def rows(mask, memory=True):

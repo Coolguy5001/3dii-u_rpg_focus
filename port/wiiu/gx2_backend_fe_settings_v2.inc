@@ -7023,17 +7023,19 @@ void gfx_thread_init() {
     // Enable the validated renderer paths. Diagnostic overrides isolate
     // individual subsystems when investigating compatibility regressions.
     // Explicit V2 files are authoritative for these options only. Missing or
-    // rejected files keep the original diagnostic/default startup behavior.
-    fe_settings_v2::Options fe{};
-    bool fe_override = false;
+    // rejected files keep the embedded Custom defaults, or the original
+    // reference diagnostic/default startup behavior in FE optimized builds.
+    fe_settings_v2::Options fe = fe_settings_v2::build_defaults;
+    bool fe_override = fe_settings_v2::explicit_defaults;
     if (FILE *f = fopen((wiiu::data_dir() + "/fe-settings-v2.txt").c_str(), "rb")) {
         char buf[96];
         const size_t n = fread(buf, 1, sizeof buf, f);
-        fe_override = n < sizeof buf && feof(f) && !ferror(f) && fe_settings_v2::parse(buf, n, fe);
+        const bool parsed = n < sizeof buf && feof(f) && !ferror(f) && fe_settings_v2::parse(buf, n, fe);
+        if (parsed) fe_override = true;
         fclose(f);
-        if (!fe_override) LOG("[fe-settings-v2] invalid file; original defaults/diagnostics retained\n");
+        if (!parsed) LOG("[fe-settings-v2] invalid file; embedded defaults retained\n");
     }
-    if (fe_override) LOG("[fe-settings-v2] override mask %u requested budget %u MiB; enhanced memory fixed on; legacy option flags ignored for controlled settings\n", (u32)fe.mask, (u32)fe.budget);
+    if (fe_override) LOG("[fe-settings-v2] explicit mask %u requested budget %u MiB; enhanced memory fixed on; legacy option flags ignored for controlled settings\n", (u32)fe.mask, (u32)fe.budget);
     else LOG("[fe-settings-v2] reference defaults and legacy diagnostics; enhanced memory fixed on\n");
     reuse_renderer_allocations = fe_override ? fe.on(fe_settings_v2::Reuse) : true;
     validate_raw_vertex_copy = fe_override ? fe.on(fe_settings_v2::Raw) : true;

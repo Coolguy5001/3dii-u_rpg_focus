@@ -1305,7 +1305,7 @@ ApplicationWindow {
                                     }
                                     SRow {
                                         title: tr("Renderer profile")
-                                        sub: app.rendererResolved === "upstream" ? tr("Original 3Dii U renderer. Switching engines requires a rebuild.") : app.rendererResolved === "rpg" ? tr("FE optimized uses the preserved V20-derived renderer. Changing an option selects Custom.") : tr("Custom FE renderer. Individual changes require a rebuild or a Custom restart file.")
+                                        sub: app.rendererResolved === "upstream" ? tr("Original 3Dii U renderer. Switching engines requires a rebuild.") : app.rendererResolved === "rpg" ? tr("FE optimized uses the recovered V2 renderer. Editing an option selects Custom.") : app.rendererMemory ? tr("Custom: recovered V2 renderer with selected options. Rebuild to embed settings.") : tr("Experimental Custom: legacy memory-off renderer. Not the strict upstream renderer. Rebuild required.")
                                         ComboBox {
                                             width: 200
                                             enabled: app.hasGame && !win.busy
@@ -1318,7 +1318,7 @@ ApplicationWindow {
                                     }
                                     SRow {
                                         title: tr("Enhanced memory management")
-                                        sub: tr("Allocation recovery, reusable buffers and optional GPU allocation safety. Rebuild required.")
+                                        sub: tr("Allocation recovery and buffer reuse. Turning this off selects the experimental legacy Custom backend. Rebuild required.")
                                         CheckBox {
                                             checked: app.rendererMemory
                                             enabled: app.hasGame && !win.busy && app.rendererResolved !== "upstream"
@@ -1342,13 +1342,13 @@ ApplicationWindow {
                                     Label {
                                         visible: app.rendererResolved !== "upstream"
                                         Layout.fillWidth: true
-                                        text: tr("Individual renderer options are remembered for this game. Editing selects Custom. Restart-time overrides work only in Custom builds. Unchecking an option disables its dependent options.")
+                                        text: tr("Settings are remembered per game. Editing selects Custom. Dependencies are enforced. Exported settings apply after restart; changing memory management requires rebuilding.")
                                         color: pal.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
                                     }
                                     SRow {
-                                        visible: app.rendererResolved === "custom"
+                                        visible: app.rendererResolved !== "upstream"
                                         title: tr("Export restart settings")
-                                        sub: tr("For installed Custom builds; copy the exported file to the game's common save directory.")
+                                        sub: tr("Export for the installed renderer type; copy the file to its common save directory.")
                                         Btn { compact: true; text: tr("Export"); enabled: app.hasGame && !win.busy; onClicked: app.exportRendererOptions() }
                                     }
                                     Repeater {

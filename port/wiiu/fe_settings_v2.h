@@ -30,6 +30,17 @@ constexpr bool valid(Options o) {
         && normalize(o).mask==o.mask;
 }
 static_assert(valid(Options{}));
+#if defined(THREEDII_RPG_MASK) != defined(THREEDII_RPG_BUDGET)
+#error "Custom FE defaults require both mask and budget"
+#endif
+#if defined(THREEDII_RPG_MASK)
+constexpr bool explicit_defaults = true;
+constexpr Options build_defaults{THREEDII_RPG_MASK, THREEDII_RPG_BUDGET};
+#else
+constexpr bool explicit_defaults = false;
+constexpr Options build_defaults{};
+#endif
+static_assert(valid(build_defaults), "Invalid FE build defaults");
 constexpr bool space(char c) {return c==' '||c=='\t'||c=='\r'||c=='\n';}
 inline bool number(const char *&p, const char *end, Word &v) {
     while (p!=end && space(*p)) ++p;
