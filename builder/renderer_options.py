@@ -72,9 +72,15 @@ class Options:
     budget: int
     memory: bool = True
 
+    @property
+    def implementation(self):
+        return {'upstream': 'upstream-reference', 'rpg': 'v20-derived-reference', 'custom': 'custom-configurable'}[self.profile]
+
     def flags(self):
         if self.profile == 'upstream':
             return ['-DTHREEDII_RPG_REFERENCE=1']
+        if self.profile == 'rpg':
+            return ['-DTHREEDII_RPG_VALIDATED=1', '-DTHREEDII_RPG_MEMORY=1']
         return [f'-DTHREEDII_RPG_MASK={self.mask}', f'-DTHREEDII_RPG_BUDGET={self.budget}',
                 f'-DTHREEDII_RPG_MEMORY={int(self.memory)}']
 

@@ -478,7 +478,7 @@ def runtime_unit_extra(extra, base):
     reference_units = ('gx2_backend.cpp', 'frontend_wiiu.cpp', 'core.cpp')
     return [f for f in extra if not f.startswith('-DTHREEDII_RPG_') or
             (f.startswith(('-DTHREEDII_RPG_REFERENCE=', '-DTHREEDII_RPG_MEMORY=')) and base in reference_units) or
-            (f.startswith(('-DTHREEDII_RPG_MASK=', '-DTHREEDII_RPG_BUDGET=')) and base == 'gx2_backend.cpp')]
+            (f.startswith(('-DTHREEDII_RPG_MASK=', '-DTHREEDII_RPG_BUDGET=', '-DTHREEDII_RPG_VALIDATED=')) and base == 'gx2_backend.cpp')]
 
 
 def build_runtime(g, args):

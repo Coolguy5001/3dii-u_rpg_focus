@@ -25,6 +25,9 @@ class RendererOptions(unittest.TestCase):
         self.assertEqual(opts.RPG_MASK.bit_count(), 17)
         self.assertFalse(opts.RPG_MASK & opts.BITS['profile'])
         self.assertTrue(opts.resolve(0, 'rpg').memory)
+        self.assertEqual(opts.resolve(0, 'rpg').flags(), ['-DTHREEDII_RPG_VALIDATED=1', '-DTHREEDII_RPG_MEMORY=1'])
+        self.assertEqual(opts.resolve(0, 'rpg').implementation, 'v20-derived-reference')
+        self.assertNotIn('-DTHREEDII_RPG_VALIDATED=1', opts.resolve(0, 'custom', opts.RPG_MASK, 96).flags())
         self.assertFalse(opts.resolve(0, 'upstream').memory)
         self.assertEqual(opts.resolve(0, 'custom', 0, 128).flags(),
                          ['-DTHREEDII_RPG_MASK=0', '-DTHREEDII_RPG_BUDGET=128', '-DTHREEDII_RPG_MEMORY=1'])
@@ -89,8 +92,20 @@ class RendererOptions(unittest.TestCase):
             condition = '#if defined(THREEDII_RPG_REFERENCE)'
             if not stem.endswith('gx2_backend'):
                 condition += ' || (defined(THREEDII_RPG_MEMORY) && !THREEDII_RPG_MEMORY)'
-            self.assertIn(f'{condition}\n#include "{ref.name}"\n#else\n', source)
+            branch = f'{condition}\n#include "{ref.name}"\n'
+            if stem.endswith('gx2_backend'):
+                branch += '#elif defined(THREEDII_RPG_VALIDATED)\n#include "gx2_backend_fe_reference.inc"\n'
+            self.assertIn(branch + '#else\n', source)
             self.assertTrue(source.rstrip().endswith('#endif // THREEDII_RPG_REFERENCE'))
+
+    def test_fe_reference_identity(self):
+        data = (ROOT / 'port/wiiu/gx2_backend_fe_reference.inc').read_bytes().replace(b'\r\n', b'\n')
+        blob = hashlib.sha1(f'blob {len(data)}\0'.encode('ascii') + data).hexdigest()
+        self.assertEqual(blob, 'a47526d244ee7f914cd499cbe2642ef651f670fa')
+        self.assertIn('constexpr bool gpu_copy_rect_enabled = true;', data.decode('utf-8'))
+        self.assertNotIn('rpg_renderer_options.h', data.decode('utf-8'))
+        for title in opts.RPG_TITLES:
+            self.assertEqual(opts.resolve(title).flags(), opts.resolve(title, 'rpg').flags())
 
     def test_compiler_flag_isolation(self):
         # Read the actual build function without initializing Windows toolchains.

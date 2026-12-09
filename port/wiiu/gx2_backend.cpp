@@ -1,6 +1,8 @@
 // Strict reference profile: compile the preserved upstream translation unit.
 #if defined(THREEDII_RPG_REFERENCE)
 #include "gx2_backend_upstream_reference.inc"
+#elif defined(THREEDII_RPG_VALIDATED)
+#include "gx2_backend_fe_reference.inc"
 #else
 // The PICA200 on GX2. Modeled on runtime/gpu/metal.mm, with the same division of labour: registers are decoded by the shared code
 // in runtime/gpu, and this file turns each draw into GPU state. Shaders are compiled ahead of time (tools/shadergen_main.cpp); a
@@ -7103,7 +7105,7 @@ void gfx_thread_init() {
     in_cemu = wiiu::debug_flag("cemu");
     partial_tile_readback = options.on(Partial);
     fast_tiled_conversion = options.on(Tiles);
-    gpu_copy_rect_enabled = options.on(Rect);
+    gpu_copy_rect_enabled = options.on(rpg_renderer::Rect);
     gapped_copy_enabled = options.on(Padded);
     LOG("[gapped-copy] enabled %u\n", (unsigned)gapped_copy_enabled);
     track_copy_lifecycle = options.on(Lifecycle);

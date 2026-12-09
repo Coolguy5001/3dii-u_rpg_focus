@@ -450,5 +450,9 @@
   "{n} games added to Your games.": "{n} games toegevoegd aan Je games.",
   "{n} games added to Your games. {m} encrypted one need your 3DS keys first (Settings).": "{n} games toegevoegd aan Je games. {m} versleutelde heeft eerst je 3DS-sleutels nodig (Instellingen).",
   "{n} games added to Your games. {m} encrypted ones need your 3DS keys first (Settings).": "{n} games toegevoegd aan Je games. {m} versleutelde hebben eerst je 3DS-sleutels nodig (Instellingen).",
-  "{size} GB in {where}. The builder makes them again as it needs them.": "{size} GB in {where}. De Builder maakt ze opnieuw als hij ze nodig heeft."
+  "{size} GB in {where}. The builder makes them again as it needs them.": "{size} GB in {where}. De Builder maakt ze opnieuw als hij ze nodig heeft.",
+  "FE optimized uses the preserved V20-derived renderer. Changing an option selects Custom.": "FE optimized gebruikt de bewaarde, van V20 afgeleide renderer. Een optie wijzigen selecteert Custom.",
+  "Custom FE renderer. Individual changes require a rebuild or a Custom restart file.": "Aangepaste FE-renderer. Afzonderlijke wijzigingen vereisen opnieuw bouwen of een Custom-herstartbestand.",
+  "Individual renderer options are remembered for this game. Editing selects Custom. Restart-time overrides work only in Custom builds. Unchecking an option disables its dependent options.": "Afzonderlijke rendereropties worden voor dit spel onthouden. Wijzigen selecteert Custom. Herstartinstellingen werken alleen in Custom-builds. Een optie uitschakelen schakelt ook afhankelijke opties uit.",
+  "For installed Custom builds; copy the exported file to the game's common save directory.": "Voor geïnstalleerde Custom-builds; kopieer het geëxporteerde bestand naar de gemeenschappelijke opslagmap van het spel."
 }

@@ -848,7 +848,7 @@ class App(QObject):
 
     @Slot()
     def exportRendererOptions(self):
-        if not self.game or self.busy() or self._s['rendererResolved'] == 'upstream':
+        if not self.game or self.busy() or self._s['rendererResolved'] != 'custom':
             return
         path, _ = QFileDialog.getSaveFileName(None, 'Export renderer restart settings',
                                               'renderer-options.txt', 'Text file (*.txt)')
@@ -861,7 +861,7 @@ class App(QObject):
             self.tell('Could not export renderer settings', str(e), 'error')
             return
         self.tell('Renderer restart settings exported',
-                  'For a game already built with the RPG renderer, put this file (named renderer-options.txt) in its Wii U common save directory. Restart the game. Enhanced memory management is a build-time choice and cannot be changed by this file. Remove the file to restore the embedded build defaults.')
+                  'For a game already built with the Custom renderer, put this file (named renderer-options.txt) in its Wii U common save directory. Restart the game. Enhanced memory management is a build-time choice and cannot be changed by this file. Remove the file to restore the embedded build defaults.')
 
     @Slot(str)
     def setGameLanguage(self, language):

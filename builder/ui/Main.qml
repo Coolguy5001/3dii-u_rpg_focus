@@ -1305,7 +1305,7 @@ ApplicationWindow {
                                     }
                                     SRow {
                                         title: tr("Renderer profile")
-                                        sub: app.rendererResolved === "upstream" ? tr("Original 3Dii U renderer. Switching engines requires a rebuild.") : tr("FE renderer. Experimental on untested games.")
+                                        sub: app.rendererResolved === "upstream" ? tr("Original 3Dii U renderer. Switching engines requires a rebuild.") : app.rendererResolved === "rpg" ? tr("FE optimized uses the preserved V20-derived renderer. Changing an option selects Custom.") : tr("Custom FE renderer. Individual changes require a rebuild or a Custom restart file.")
                                         ComboBox {
                                             width: 200
                                             enabled: app.hasGame && !win.busy
@@ -1342,13 +1342,13 @@ ApplicationWindow {
                                     Label {
                                         visible: app.rendererResolved !== "upstream"
                                         Layout.fillWidth: true
-                                        text: tr("Individual renderer options are remembered for this game. Changes become build defaults; restart-time overrides are also supported. Unchecking an option disables its dependent options.")
+                                        text: tr("Individual renderer options are remembered for this game. Editing selects Custom. Restart-time overrides work only in Custom builds. Unchecking an option disables its dependent options.")
                                         color: pal.muted; font.pixelSize: 12; wrapMode: Text.WordWrap
                                     }
                                     SRow {
-                                        visible: app.rendererResolved !== "upstream"
+                                        visible: app.rendererResolved === "custom"
                                         title: tr("Export restart settings")
-                                        sub: tr("For installed FE-renderer builds; copy the exported file to the game's common save directory.")
+                                        sub: tr("For installed Custom builds; copy the exported file to the game's common save directory.")
                                         Btn { compact: true; text: tr("Export"); enabled: app.hasGame && !win.busy; onClicked: app.exportRendererOptions() }
                                     }
                                     Repeater {

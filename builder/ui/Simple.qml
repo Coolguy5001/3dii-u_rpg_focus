@@ -473,7 +473,7 @@ ApplicationWindow {
                     }
                     Label {
                         Layout.fillWidth: true; wrapMode: Text.WordWrap
-                        text: app.rendererResolved === "upstream" ? "Original 3Dii U renderer. Switching engines requires a rebuild." : "FE renderer. Experimental on untested games."
+                        text: app.rendererResolved === "upstream" ? "Original 3Dii U renderer. Switching engines requires a rebuild." : app.rendererResolved === "rpg" ? "FE optimized uses the preserved V20-derived renderer. Changing an option selects Custom." : "Custom FE renderer. Individual changes require a rebuild or a Custom restart file."
                     }
                     CheckBox {
                         text: "Enhanced memory management (rebuild required)"
@@ -497,7 +497,7 @@ ApplicationWindow {
                         }
                     }
                     Button {
-                        visible: app.rendererResolved !== "upstream"
+                        visible: app.rendererResolved === "custom"
                         text: "Export restart settings..."
                         enabled: app.hasGame && !win.busy
                         onClicked: app.exportRendererOptions()
