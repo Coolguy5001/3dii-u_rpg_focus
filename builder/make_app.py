@@ -197,8 +197,8 @@ def version_resource(path, version):
     from PyInstaller.utils.win32 import versioninfo as v
     import credits
     nums = tuple(([int(n) for n in version.split('.') if n.isdigit()] + [0] * 4)[:4])
-    strings = {'CompanyName': '3Dii U', 'FileDescription': NAME, 'FileVersion': version, 'InternalName': NAME, 'LegalCopyright': credits.LICENCE,
-               'OriginalFilename': NAME + '.exe', 'ProductName': NAME, 'ProductVersion': version}
+    strings = {'CompanyName': '3Dii U FE Edition contributors', 'FileDescription': credits.APP, 'FileVersion': version, 'InternalName': NAME, 'LegalCopyright': credits.LICENCE,
+               'OriginalFilename': NAME + '.exe', 'ProductName': credits.APP, 'ProductVersion': version}
     info = v.VSVersionInfo(ffi=v.FixedFileInfo(filevers=nums, prodvers=nums),
                            kids=[v.StringFileInfo([v.StringTable('040904B0', [v.StringStruct(k, s) for k, s in strings.items()])]),
                                  v.VarFileInfo([v.VarStruct('Translation', [1033, 1200])])])

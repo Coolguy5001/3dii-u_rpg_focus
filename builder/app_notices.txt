@@ -26,12 +26,15 @@ FFmpeg 4.4's libavcodec and libavutil, AAC decoder only (GNU LGPL v2.1 or later)
 makerom 0.19.0 from Project_CTR by 3DSGuy, applestash and Jakcron (MIT), with Mbed TLS (Apache 2.0) and libyaml (MIT)
   _internal\bin\makerom.exe: https://github.com/3DSGuy/Project_CTR
 
-Python 3.14 (Python Software Foundation License), with OpenSSL 3 (Apache 2.0) and the libraries Python ships
-Qt 6.12 and PySide6 / Shiboken6 6.12 (GNU LGPL v3), as separate DLLs that can be replaced with other builds
+Python 3.13.17 (Python Software Foundation License), with OpenSSL 3 (Apache 2.0) and the libraries Python ships
+Qt 6.11.3 and PySide6 / Shiboken6 6.11.3 (GNU LGPL v3), as separate DLLs that can be replaced with other builds
 pyctr (MIT), PyCryptodome (BSD 2-Clause and public domain), cryptography (Apache 2.0 or BSD 3-Clause), cffi and setuptools (MIT)
 PyInstaller bootloader (GNU GPL v2 or later, with its exception for bundled programs)
 Microsoft Visual C++ and Universal C runtime files, redistributed with Python under Microsoft's terms
   all in _internal
+
+Lua 5.4.7 (MIT), by R. Ierusalimschy, L. H. de Figueiredo and W. Celes.
+  engine\third_party\lua: https://www.lua.org/
 
 The boot movie every game's title carries comes from shinyquagsire23's woomïnstaller (GNU LGPL v2.1).
 

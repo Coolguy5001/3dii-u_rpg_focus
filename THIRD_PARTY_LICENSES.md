@@ -51,18 +51,18 @@ bundled with the Builder. A valid user-supplied archive takes precedence.
 | [FFmpeg](https://ffmpeg.org/) libavcodec, libavutil (AAC decoder only) | 4.4 | the FFmpeg developers | LGPL-2.1-or-later (built without `--enable-gpl`, by `tools/aac_build.sh`) | yes (weak) | app (`engine/toolchain/aac_ppc`); games with AAC music |
 | [makerom](https://github.com/3DSGuy/Project_CTR) (Project_CTR) | 0.19.0 | 3DSGuy, applestash, Jakcron | MIT; contains Mbed TLS (Apache-2.0) and libyaml (MIT) | no | app (`bin/makerom.exe`, downloaded, not in git) |
 | [pyctr](https://github.com/ihaveamac/pyctr) | 0.7.6 | Ian Burgwin (ihaveamac) | MIT | no | app; builder source |
-| [PyCryptodome / PyCryptodomex](https://www.pycryptodome.org/) | 4.3.0 / 3.24.1 | Helder Eijs (Legrandin) and contributors | BSD-2-Clause and public domain | no | app |
-| [cryptography](https://cryptography.io/) | 50.0.2 | the cryptography contributors (PyCA) | Apache-2.0 OR BSD-3-Clause | no | app (the WUP packer, `phase0/tools/pack_wup.py`, encrypts with it) |
+| [PyCryptodome / PyCryptodomex](https://www.pycryptodome.org/) | 4.7.0 / 3.24.2 | Helder Eijs (Legrandin) and contributors | BSD-2-Clause and public domain | no | app |
+| [cryptography](https://cryptography.io/) | 51.0.1 | the cryptography contributors (PyCA) | Apache-2.0 OR BSD-3-Clause | no | app (the WUP packer, `phase0/tools/pack_wup.py`, encrypts with it) |
 | [cffi](https://cffi.readthedocs.io/) | 2.1.1 | Armin Rigo, Maciej Fijalkowski and contributors | MIT | no | app |
 | [OpenSSL](https://www.openssl.org/) | 3.x, as shipped with Python and cryptography | The OpenSSL Project Authors | Apache-2.0 | no | app (`libcrypto-3*.dll`, `libssl-3*.dll`) |
-| [Python](https://www.python.org/) and its standard library | 3.14.8 | Python Software Foundation and contributors | PSF-2.0 (with the licences of the software Python incorporates: libffi, expat, bzip2, xz, zstd and others, [listed here](https://docs.python.org/3/license.html)) | no | app (the bundled interpreter) |
-| [setuptools](https://github.com/pypa/setuptools) | 84.0.0 | the Python Packaging Authority | MIT | no | app (pulled in by the bundler) |
+| [Python](https://www.python.org/) and its standard library | 3.13.17 | Python Software Foundation and contributors | PSF-2.0 (with the licences of the software Python incorporates: libffi, expat, bzip2, xz, zstd and others, [listed here](https://docs.python.org/3/license.html)) | no | app (the bundled interpreter) |
+| [setuptools](https://github.com/pypa/setuptools) | 84.2.1 | the Python Packaging Authority | MIT | no | app (pulled in by the bundler) |
 | [Qt](https://www.qt.io/) | 6.11.3 | The Qt Company Ltd. and other contributors | LGPL-3.0-only (the Qt modules the app uses) | yes (weak) | app, as separate, replaceable DLLs |
 | [PySide6 / Shiboken6](https://wiki.qt.io/Qt_for_Python) | 6.11.3 | The Qt Company Ltd. | LGPL-3.0-only | yes (weak) | app, as separate, replaceable files; builder source |
 | [PyInstaller](https://pyinstaller.org/) bootloader | 6.22.3 | PyInstaller Development Team; Giovanni Bajo; McMillan Enterprises, Inc. | GPL-2.0-or-later with the PyInstaller Bootloader Exception; run-time hooks Apache-2.0 | no (the exception covers bundling) | app (`3Dii U Builder.exe`) |
 | Microsoft Visual C++ and Universal C runtimes | as shipped with Python | Microsoft Corporation | Microsoft's redistribution terms for these runtime files | no | app (`VCRUNTIME140*.dll`, `ucrtbase.dll`, `api-ms-win-*.dll`) |
 | [woomïnstaller](https://github.com/shinyquagsire23/woominstaller)'s boot movie | as in its repository | shinyquagsire23 (Max Thomas) | LGPL-2.1 | yes (weak) | repository (`phase0/title*/meta/bootMovie.h264`); copied into every game's title |
-| [Lua](https://www.lua.org/) | 5.4.7 | Lua.org, PUC-Rio (R. Ierusalimschy, L. H. de Figueiredo, W. Celes) | MIT | no | repository (`third_party/lua`, its `src` folder without `lua.c` and `luac.c`); games (`port/wiiu/lua_all.cpp`: the DS Virtual Console menu's scripts and data) |
+| [Lua](https://www.lua.org/) | 5.4.7 | Lua.org, PUC-Rio (R. Ierusalimschy, L. H. de Figueiredo, W. Celes) | MIT | no | repository and app (`third_party/lua`, its `src` folder without `lua.c` and `luac.c`); games (`port/wiiu/lua_all.cpp`: the DS Virtual Console menu's scripts and data) |
 
 ### Also in the app, unused by the build
 
@@ -108,7 +108,7 @@ These follow from the licences above.
    devkitPro's sources for devkitPPC 16.2.0 (GCC), Binutils 2.47 and newlib 4.6.0.20260123
    ([devkitPro/buildscripts](https://github.com/devkitPro/buildscripts)), wut-tools 1.3.5, general-tools 1.4.4 and
    gamecube-tools 1.0.7.
-3. **LGPL (FFmpeg 4.4, Qt 6.12, PySide6 6.12, and the unused mpg123 and libsmb2).** Their source, the same way.
+3. **LGPL (FFmpeg 4.4, Qt 6.11.3, PySide6 6.11.3, and the unused mpg123 and libsmb2).** Their source, the same way.
    FFmpeg's is [ffmpeg-4.4.tar.xz](https://ffmpeg.org/releases/ffmpeg-4.4.tar.xz) plus `tools/aac_build.sh`. Qt and
    PySide6 stay separate, replaceable files in the app.
 4. **Permissive licences (MIT, BSD, Zlib, Apache-2.0, PSF).** Their notices. This file carries them, and the app ships

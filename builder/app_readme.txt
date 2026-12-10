@@ -1,8 +1,21 @@
-3Dii U Builder {version}
+3Dii U Builder - FE Edition {version} (Public Beta)
 =========================
 
 3Dii U Builder turns your own 3DS game dumps into games you install on your Wii U. There's nothing else to install: this folder is the whole program.
 
+
+ABOUT FE EDITION
+
+This is an unofficial, open-source Fire Emblem-focused fork of 3Dii U.
+FE Edition: https://github.com/Coolguy5001/3dii-u_rpg_focus
+Original project: https://github.com/J-Glitch2502/3dii-u
+
+Automatic selects the optimized renderer for the two supported US Fire Emblem title IDs. Other games use the original renderer.
+FE optimized is the recommended starting point for those two titles.
+3Dii U default uses the original renderer implementation.
+Custom exposes experimental renderer settings. Changing these settings can affect performance, graphics and stability.
+
+Awakening, Fates Special Edition and Mario Kart 7 have passed initial Wii U hardware tests. Full campaigns, extended stability and broader regression coverage are not verified.
 
 WHAT YOU NEED
 
@@ -68,12 +81,13 @@ IF A GAME RUNS SLOWLY OR FREEZES ON THE WII U
 
 UPDATES
 
-- When it starts, the builder asks GitHub for the list of its releases; it only downloads the one you choose. If there's an update, the
+- When it starts, the builder asks only the FE Edition GitHub repository for releases; it only downloads the one you choose. If there's an update, the
   Build page offers it; Help > Check for updates asks again at any time.
-- Press "Update" and the new version is downloaded into the builder's data folder, %LOCALAPPDATA%\3Dii U Builder\app. It opens from then
+  GitHub prereleases are currently excluded from this updater. Public beta packages can be downloaded manually from the FE Edition repository.
+- Press "Update" and the new version is downloaded into the builder's data folder, %LOCALAPPDATA%\3Dii U Builder FE Edition\app. It opens from then
   on: at once with "Restart now", or the next time you start the builder. The folder you unzipped is never changed.
 - If an update goes wrong: hold Shift while starting the builder to open the copy you unzipped, or delete the folder
-  %LOCALAPPDATA%\3Dii U Builder\app and the copy you unzipped runs again. A version that fails to start is set aside by itself, and
+  %LOCALAPPDATA%\3Dii U Builder FE Edition\app and the copy you unzipped runs again. A version that fails to start is set aside by itself, and
   Help > Check for updates offers it again.
 
 
@@ -86,7 +100,8 @@ REPORTING A PROBLEM
 
 WHAT STAYS ON YOUR PC
 
-- The builder works in %LOCALAPPDATA%\3Dii U Builder.
+- Preferences are currently shared with the original Builder.
+- The builder works in %LOCALAPPDATA%\3Dii U Builder FE Edition.
   It keeps its compiled runtime there for the next game, plus up to 2 GB of each game's compiled code, so building a game again
   (with its update, or after a Builder update) only compiles what changed. It deletes each game's other work files when the build ends.
   Deleting that folder frees the space; the builder makes it again.
