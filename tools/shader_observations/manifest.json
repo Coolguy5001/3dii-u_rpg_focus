@@ -545,6 +545,18 @@
       "bytes": 98016,
       "sha256": "9928b417c59c4eb0ac7286b676b38479a4b0d0f11e852c906fdf965856f906f9"
     },
+    "games/g_afee/shader_logs/fe_observed.vsf": {
+      "bytes": 456,
+      "sha256": "c437ce0be2420d45b192392e17a0d4a88ea923e8383f6ab970d3c800b14c171b"
+    },
+    "games/g_afee/shader_logs/fe_observed.vsr": {
+      "bytes": 4368,
+      "sha256": "7738571c411af497c37558fbfedb3bcdb585a2b162a8fe4668c332a744d27a7e"
+    },
+    "games/g_afee/shader_logs/fe_observed_fs.bin": {
+      "bytes": 98160,
+      "sha256": "24edb480d6df6ae4e86ea50298a93f61dc74b3dd839d162e3830b5bd78e22565"
+    },
     "games/g_aggp/shader_logs/cemu_1114_141001.bin": {
       "bytes": 2996,
       "sha256": "4a23181e3c5e9539b82110e7c405c2ec1735fb58a1c1e642d5335f976cd519f5"
@@ -1000,6 +1012,14 @@
     "games/g_bfze/shader_logs/console_observed_fs.bin": {
       "bytes": 59980,
       "sha256": "975e4e5c8505b7f882d50018439be02eceb290c7d8a8e8311494ff684558808b"
+    },
+    "games/g_bfze/shader_logs/fe_observed.vsr": {
+      "bytes": 4188,
+      "sha256": "dd23ecf32e73de9672ad2502b52189d9c87a2d358f94e77acf2e56b6518ed3ad"
+    },
+    "games/g_bfze/shader_logs/fe_observed_fs.bin": {
+      "bytes": 60336,
+      "sha256": "92a349dbec06ee353a4a8911dd622374c080398b803d6cdb1cde5038733318ca"
     },
     "games/g_bhde/shader_logs/cemu_w0435.bin": {
       "bytes": 164,
