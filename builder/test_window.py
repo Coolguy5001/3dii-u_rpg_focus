@@ -115,6 +115,34 @@ try:
     state.set(hasGame=True, gameName='A game', badge='Untested', icon=icon, hasArt=True, artUrl=QUrl.fromLocalFile(art).toString(),
               library=[dict(path='C:/a.3ds', name='One', icon=icon, cover='', current=True), dict(path='C:/b.3ds', name='Two', icon=icon, cover='', current=False)],
               cards=[dict(path='E:\\', label='E:\\    set up for a Wii U'), dict(path='F:\\', label='F:\\    removable drive')])
+    # A populated library must instantiate only the selected presentation.
+    previous_library = state.library
+    previous_mode = state.libraryList
+    populated = [
+        dict(path=f'C:/test-{i}.3ds', name=f'Test game {i}',
+             icon=icon, cover='', current=False,
+             status='Plays', cemu='Untested', built=True,
+             lastOk=True, lastWhen='2026-12-09',
+             lastWhere='', stale=False)
+        for i in range(40)
+    ]
+    win.setProperty('page', 'games')
+    state.set(library=populated)
+    list_repeater = win.findChild(QObject, 'libraryListRepeater')
+    tile_repeater = win.findChild(QObject, 'libraryTileRepeater')
+    assert list_repeater is not None
+    assert tile_repeater is not None
+    for list_mode in (True, False, True):
+        state.setLibraryList(list_mode)
+        settle('populated library presentation')
+        expected = (40, 0) if list_mode else (0, 40)
+        actual = (list_repeater.property('count'),
+                  tile_repeater.property('count'))
+        assert actual == expected, (actual, expected)
+    state.set(library=previous_library)
+    state.setLibraryList(previous_mode)
+    settle('restored library')
+
     for page in ('games', 'game', 'builds', 'compat', 'settings', 'help'):
         win.setProperty('page', page)
         settle(f'page {page}')

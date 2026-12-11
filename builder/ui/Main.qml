@@ -686,6 +686,7 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     spacing: 14
                     Repeater {
+                        objectName: "libraryListRepeater"
                         model: gamesPage.listMode ? gamesPage.shown : []
                         Item {
                             id: row
@@ -749,7 +750,9 @@ ApplicationWindow {
                     readonly property int cols: Math.max(2, Math.floor((width + spacing) / (196 + spacing)))
                     readonly property real tileW: (width - (cols - 1) * spacing) / cols
                     Repeater {
-                        model: gamesPage.shown
+                        objectName: "libraryTileRepeater"
+                        // Do not instantiate hidden tile delegates in list mode.
+                        model: gamesPage.listMode ? [] : gamesPage.shown
                         Rectangle {
                             id: tile
                             required property var modelData
